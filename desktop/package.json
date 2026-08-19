@@ -1,0 +1,81 @@
+{
+  "name": "guadan-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Guadan Assistant - Itembay / Itemmania / DD373",
+  "author": "guadan",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && electron .\"",
+    "build": "vite build",
+    "start": "electron .",
+    "preview": "vite preview",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder --win"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "vite": "^6.0.7",
+    "wait-on": "^8.0.1"
+  },
+  "build": {
+    "appId": "com.guadan.desktop",
+    "productName": "Guadan",
+    "copyright": "Copyright (c) guadan",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "ico/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../engine/dist/guadan-engine",
+        "to": "engine",
+        "filter": ["**/*"]
+      }
+    ],
+    "win": {
+      "icon": "ico/icon.ico",
+      "executableName": "Guadan",
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "Guadan-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "挂单助手",
+      "installerIcon": "ico/icon.ico",
+      "uninstallerIcon": "ico/icon.ico",
+      "installerHeaderIcon": "ico/icon.ico",
+      "installerLanguages": ["zh_CN", "en_US"],
+      "language": "2052",
+      "artifactName": "Guadan-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Guadan-${version}-portable.exe"
+    }
+  }
+}
