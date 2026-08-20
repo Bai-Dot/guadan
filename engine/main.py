@@ -259,7 +259,6 @@ class Engine:
             "platform.hide_orders",
             "platform.show_orders",
             "platform.delete_orders",
-            "auto_list.preview",
             "auto_list.run",
         ):
             p = payload.get("platform")
@@ -784,15 +783,6 @@ class Engine:
             )
             await self.broadcast_event("state", await self.build_state())
             return {"ok": True, "result": result}
-
-        if action == "auto_list.preview":
-            result = await self.scheduler.preview_auto_list(
-                platform=payload.get("platform") or "itemmania",
-                label=payload.get("label") or "塔2",
-                server=str(payload.get("server") or ""),
-                quantity=str(payload.get("quantity") or "1억"),
-            )
-            return result
 
         if action == "auto_list.run":
             servers_raw = payload.get("servers")

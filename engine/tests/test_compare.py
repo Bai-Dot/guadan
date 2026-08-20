@@ -1,4 +1,4 @@
-"""Tests for DD373 compare builder + server matching."""
+﻿"""Tests for DD373 compare builder + server matching."""
 
 import sys
 from pathlib import Path
@@ -100,6 +100,7 @@ def test_nth_sorted_unit():
     assert nth_sorted_unit([0.01, 0.02, 0.03, 0.04, 0.05, 0.06], n=5) == 0.05
     assert nth_sorted_unit([0.01, 0.02], n=5) == 0.02
     assert nth_sorted_unit([], n=5) is None
+    assert nth_sorted_unit([0.03, 0.01, 0.02]) == 0.01  # default n=1
 
 
 def test_build_compare_server_match():
@@ -122,7 +123,9 @@ def test_build_compare_server_match():
             "raw": {"unit_per_wan": "0.10", "ratio_per_yuan": "10"},
         },
     ]
-    c = build_compare(platform, dd373, label="塔2", platform="itembay")
+    c = build_compare(
+        platform, dd373, label="塔2", platform="itembay", kr_compare_rank=4
+    )
     assert c["match_mode"] == "server"
     assert set(c["matched_servers"]) == {"지켈", "루터스"}
     # 塔2：≥5000万池内韩站参考第4价（仅2条 → 取最高；各区间选源同口径）
@@ -206,7 +209,7 @@ def test_build_compare_ta2_qty_filter():
             "raw": {"unit_per_wan": "0.026"},
         },
     ]
-    c = build_compare(platform, dd373, label="塔2", platform="itembay")
+    c = build_compare(platform, dd373, label="塔2", platform="itembay", kr_compare_rank=4)
     assert c["sell_price"] == 6700
     # ≥5000万累加：0.71+1.2+1.5+2=5.41>5 → 首次越过单价 0.023
     assert c["buy_price"] == 0.023
@@ -225,7 +228,7 @@ def test_build_compare_dd373_cumulative():
         }
         for i in range(1, 8)
     ]
-    c = build_compare(platform, dd373, label="塔2", platform="itembay")
+    c = build_compare(platform, dd373, label="塔2", platform="itembay", kr_compare_rank=4)
     # 1+2+3=6>5 → 首次越过单价 0.03
     assert c["buy_price"] == 0.03
 
@@ -249,7 +252,7 @@ def test_build_compare_chinese_only_dd373():
             "raw": {"unit_per_wan": "0.05", "ratio_per_yuan": "20"},
         },
     ]
-    c = build_compare(platform, dd373, label="塔2", platform="itembay")
+    c = build_compare(platform, dd373, label="塔2", platform="itembay", kr_compare_rank=4)
     assert c["match_mode"] == "server"
     assert set(c["matched_servers"]) == {"케레니스"}
     assert c["best_server"] == "케레니스"
@@ -290,7 +293,7 @@ def test_build_compare_fallback():
             "raw": {"unit_per_wan": "0.0109", "ratio_per_yuan": "91.7"},
         }
     ]
-    c = build_compare(platform, dd373, label="塔2", platform="itembay")
+    c = build_compare(platform, dd373, label="塔2", platform="itembay", kr_compare_rank=4)
     assert c["match_mode"] == "all"
     assert c["stock"] == 1
     assert c["buy_price"] == 0.0109

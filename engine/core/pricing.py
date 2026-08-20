@@ -90,11 +90,11 @@ def filter_listings(
 # 塔2改价（单一口径）
 # - DD373：同服≥5000万累加；优先>上限，池深不够按步长降至下限；/汇率/0.912×口径
 # - 各挂单计算上限区间均比价选源：
-#   韩币单价直接比 — DD373反算>韩网第4 → 用DD373；
-#   DD373反算<韩网第4 → 用韩网第4减10；
-#   DD373反算=韩网第4 → 用韩网第4（不减10）。
-#   假单：先滤 100만당 < 阈值（可配置，默认400）再取第4；
-#   若 DD 反算成 100만당 < 阈值 → 不用 DD，跟韩网第4−10
+#   韩币单价直接比 — DD373反算>韩网第 n → 用DD373；
+#   DD373反算<韩网第 n → 用韩网第 n 减10；
+#   DD373反算=韩网第 n → 用韩网第 n（不减10）。
+#   假单：先滤 100만당 < 阈值（可配置，默认400）再取第 n（可配置，默认4）；
+#   若 DD 反算成 100만당 < 阈值 → 不用 DD，跟韩网第 n −10
 # - 挂单：一单一单（先单独解隐，再算价改价）
 TA2_MIN_QUANTITY = 50_000_000
 TA2_CUMULATIVE_QTY_THRESHOLD = 500_000_000  # 优先上限（默认 5亿）
@@ -120,6 +120,19 @@ def parse_ta2_kr_min_unit_100man(raw: Any) -> int:
     except (TypeError, ValueError):
         return int(TA2_KR_MIN_UNIT_PRICE_100MAN)
     return max(0, n)
+
+
+def parse_ta2_kr_compare_rank(raw: Any) -> int | None:
+    """解析韩网比价档位（1-based）。空/非法 → None（无默认，须自行填写）。"""
+    if raw is None or raw == "":
+        return None
+    try:
+        n = int(float(str(raw).strip().replace(",", "")))
+    except (TypeError, ValueError):
+        return None
+    if n < 1:
+        return None
+    return n
 
 
 def cheonman_as_100man(cheonman_unit: int | float) -> int:
@@ -177,7 +190,7 @@ def parse_ta2_cum_qty_max(raw: Any) -> int:
 
 
 def ta2_needs_kr_compare(cum_qty_max: int | None = None) -> bool:
-    """累计上限 ≥3亿 → 须与韩网第4比价选源（各区间均比价）."""
+    """累计上限 ≥3亿 → 须与韩网第 n 比价选源（各区间均比价）."""
     return _qty_yi_num(parse_ta2_cum_qty_max(cum_qty_max)) >= TA2_COMPARE_MIN_YI
 
 
@@ -209,14 +222,6 @@ def _above_dd373_skip_reason(
     if "缺少" in (gate_reason or "") or "无有效" in (gate_reason or ""):
         return f"行情首价 {p1}：{gate_reason}"
     return gate_reason or "未高于 DD373，不变"
-
-
-# 文案统一由上下限常量派生，避免各处硬编码
-TA2_CUM_QTY_BAND = ta2_cum_qty_band_for()
-TA2_HOW_DD373 = f"DD373累计>{TA2_CUM_QTY_BAND}/汇率/0.912×口径"
-TA2_ALIGN_NOTE_DD373 = f"DD373累计>{TA2_CUM_QTY_BAND}改价"
-# 韩站比价参考：最低价起第 n 档（≥5000万池、100만당≥阈值）；各区间选源与比价面板同口径
-TA2_PLATFORM_COMPARE_RANK = 4
 
 
 def ceil_to_tens(n: int | float) -> int:
@@ -336,7 +341,7 @@ def ta2_kr_ref_unit(
     """
     from core.compare import nth_sorted_unit
 
-    n = int(rank if rank is not None else TA2_PLATFORM_COMPARE_RANK)
+    n = int(rank) if rank is not None else 0
     floor = (
         int(TA2_KR_MIN_UNIT_PRICE_100MAN)
         if min_unit_100man is None
@@ -352,6 +357,8 @@ def ta2_kr_ref_unit(
         competitors, TA2_MIN_QUANTITY, platform=platform
     )
     competitors = filter_listings_by_min_unit(competitors, floor)
+    if n < 1:
+        return None, competitors
     if not competitors:
         return None, competitors
     units = [int(c["unit_price"]) for c in competitors]
@@ -368,6 +375,7 @@ def ta2_pick_vs_kr(
     platform: str = "",
     how_dd373: str = "",
     min_unit_100man: int | None = None,
+    rank: int | None = None,
 ) -> tuple[int, str]:
     """比价选源：韩币单价直接比。
 
@@ -376,8 +384,11 @@ def ta2_pick_vs_kr(
       DD反算 < 韩网第 n → 挂第 n −10；
       DD反算 = 韩网第 n → 挂第 n（不减10）
     ``min_unit_100man``：阈值，None 用默认，0 不强制跟韩网。
+    ``rank``：韩网第几低价，必须 ≥1。
     """
-    rank = TA2_PLATFORM_COMPARE_RANK
+    if rank is None or int(rank) < 1:
+        raise ValueError("请填写比价第几（≥1）")
+    rank = max(1, int(rank))
     under = int(TA2_KR_UNDERCUT)
     floor_100 = (
         int(TA2_KR_MIN_UNIT_PRICE_100MAN)
@@ -1038,24 +1049,31 @@ def decide_price(
     my_price_override: int | None = None,
     cum_qty_max: int | None = None,
     min_unit_100man: int | None = None,
+    kr_compare_rank: int | None = None,
 ) -> PricingDecision:
     """
     非塔2：跟第二价 P2；``require_above_dd373`` 时行情首价须 > DD373。
     塔2：默认 DD373 反算；``require_above_dd373`` 表示开启比价选源
-    （韩币：DD换算100만당<阈值 → 跟韩网第4−10；否则 DD>第4用DD、
-    DD=第4挂第4不减10、DD<第4则第4−10；假单 100만당<阈值 先滤）。
+    （韩币：DD换算100만당<阈值 → 跟韩网第 n −10；否则 DD>第n用DD、
+    DD=第n挂第n不减10、DD<第n则第n−10；假单 100만당<阈值 先滤）。
 
     hang_mode: 按挂单改价，不要求市场里出现「我的名字」。
     my_price_override: 挂单折算单价，用于「已是目标价」判断。
     undercut: 保留参数但忽略。
     cum_qty_max: 塔2累计取价优先上限（绝对值）.
     min_unit_100man: 假单过滤阈值（100만당），None 用默认，0 不过滤。
+    kr_compare_rank: 韩网第几低价比价，未填则无法比价选源。
     """
     is_ta2 = (label or "") == "塔2"
     floor_100 = (
         int(TA2_KR_MIN_UNIT_PRICE_100MAN)
         if min_unit_100man is None
         else max(0, int(min_unit_100man))
+    )
+    kr_rank = (
+        max(1, int(kr_compare_rank))
+        if kr_compare_rank is not None and int(kr_compare_rank) >= 1
+        else None
     )
     my_listing = find_my_listing(listings, my_name)
     if my_price_override is not None:
@@ -1088,14 +1106,25 @@ def decide_price(
             )
         competitors = empty
         p2 = None
-        # 比价选源：韩币直接比 — DD>第4用DD；DD=第4挂第4不减10；DD<第4用第4−10
+        # 比价选源：韩币直接比 — DD>第n用DD；DD=第n挂第n不减10；DD<第n用第n−10
         if require_above_dd373:
+            if kr_rank is None:
+                return PricingDecision(
+                    action="skip",
+                    target=target,
+                    p2=None,
+                    my_price=my_price,
+                    reason="请填写「比价第几」后再与韩网比价",
+                    filtered_count=0,
+                    listings=empty,
+                )
             p_ref, competitors = ta2_kr_ref_unit(
                 listings,
                 filter_sellers=filter_sellers,
                 my_name=my_name,
                 exclude_titles=exclude_titles,
                 platform=platform,
+                rank=kr_rank,
                 min_unit_100man=floor_100,
             )
             if p_ref is None:
@@ -1117,6 +1146,7 @@ def decide_price(
                 platform=platform,
                 how_dd373=how,
                 min_unit_100man=floor_100,
+                rank=kr_rank,
             )
     else:
         competitors = filter_listings(

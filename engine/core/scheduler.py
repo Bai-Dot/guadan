@@ -17,6 +17,7 @@ from core.pricing import (
     is_unit_price_order,
     market_summary,
     parse_ta2_cum_qty_max,
+    parse_ta2_kr_compare_rank,
     parse_ta2_kr_min_unit_100man,
     ta2_cum_qty_band_for,
     ta2_kr_ref_unit,
@@ -43,6 +44,14 @@ def _cum_qty_max_from_settings(settings: dict[str, Any] | None) -> int:
 def _kr_min_unit_from_settings(settings: dict[str, Any] | None) -> int:
     return parse_ta2_kr_min_unit_100man(
         (settings or {}).get("ta2_kr_min_unit_100man")
+    )
+
+
+def _kr_compare_rank_from_settings(
+    settings: dict[str, Any] | None,
+) -> int | None:
+    return parse_ta2_kr_compare_rank(
+        (settings or {}).get("ta2_kr_compare_rank")
     )
 
 
@@ -334,6 +343,7 @@ class Scheduler(HangMixin, AutoListMixin):
         settings = await self.db.get_settings()
         cum_qty_max = _cum_qty_max_from_settings(settings)
         kr_min_unit = _kr_min_unit_from_settings(settings)
+        kr_compare_rank = _kr_compare_rank_from_settings(settings)
 
         # Resolve hang-order servers for this game (KR hang sites → also drive DD373)
         # 挂单循环逐条时：只用本条/本组挂单的服务器，禁止混入其他区服行情
@@ -395,7 +405,7 @@ class Scheduler(HangMixin, AutoListMixin):
                 action="align",
             )
 
-        # 塔2：各区间均拉韩站比价选源（DD373/韩网第4−10）
+        # 塔2：各区间均拉韩站比价选源（DD373/韩网第n−10）
         needs_kr_compare = (label or "") == "塔2" and ta2_needs_kr_compare(
             cum_qty_max
         )
@@ -460,9 +470,11 @@ class Scheduler(HangMixin, AutoListMixin):
                 align_note = (
                     f"DD373累计>{ta2_cum_qty_band_for(cum_qty_max)}改价"
                     + (
-                        "·比价选DD373/韩网第4"
-                        if needs_kr_compare
-                        else ""
+                        "·比价选DD373/韩网第" + str(kr_compare_rank)
+                        if needs_kr_compare and kr_compare_rank
+                        else (
+                            "·比价未填第几" if needs_kr_compare else ""
+                        )
                     )
                 )
             else:
@@ -536,6 +548,7 @@ class Scheduler(HangMixin, AutoListMixin):
                             platform=platform,
                             cum_qty_max=cum_qty_max,
                             min_unit_100man=kr_min_unit,
+                            kr_compare_rank=kr_compare_rank,
                         )
                         dd373_unit = pick_dd373_unit(
                             dd373_dicts,
@@ -620,7 +633,7 @@ class Scheduler(HangMixin, AutoListMixin):
             fx_rate=None if monitor_only else fx_rate,
             label=label,
             platform=platform,
-            # 塔2：各区间比价选 DD373/韩网第4；其它游戏一律比价
+            # 塔2：各区间比价选 DD373/韩网第n；其它游戏一律比价
             require_above_dd373=(not monitor_only)
             and ((label or "") != "塔2" or needs_kr_compare),
             hang_mode=bool(hang_orders),
@@ -636,6 +649,7 @@ class Scheduler(HangMixin, AutoListMixin):
             ),
             cum_qty_max=cum_qty_max,
             min_unit_100man=kr_min_unit,
+            kr_compare_rank=kr_compare_rank,
         )
         if monitor_only and decision.action == "relist":
             decision.action = "skip"
@@ -839,7 +853,7 @@ class Scheduler(HangMixin, AutoListMixin):
                             ),
                             action="relist",
                         )
-                    # 塔2：按挂单区服重算；再与韩网第4比价选源（韩币单价直接比）
+                    # 塔2：按挂单区服重算；再与韩网第n比价选源（韩币单价直接比）
                     elif (
                         (label or "") == "塔2"
                         and dd373_dicts
@@ -864,40 +878,52 @@ class Scheduler(HangMixin, AutoListMixin):
                         if t2:
                             tgt = int(t2)
                             if needs_kr_compare:
-                                p_ref, _ = ta2_kr_ref_unit(
-                                    listing_dicts,
-                                    filter_sellers=job.get("filter_sellers")
-                                    or "",
-                                    my_name=my_name,
-                                    exclude_titles=job.get("exclude_titles")
-                                    or "",
-                                    platform=platform,
-                                    min_unit_100man=kr_min_unit,
-                                )
-                                if p_ref is not None:
-                                    tgt, pick_note = ta2_pick_vs_kr(
-                                        dd373_target=int(t2),
-                                        kr_ref=p_ref,
-                                        platform=platform,
-                                        how_dd373=how2,
-                                        min_unit_100man=kr_min_unit,
-                                    )
+                                if not kr_compare_rank:
                                     await self.log(
                                         platform,
-                                        f"挂单 {oid or '-'} 选源: "
-                                        f"DD373反算={int(t2)} "
-                                        f"韩网第4={int(p_ref)} → {tgt} "
-                                        f"（{pick_note}）",
-                                        action="compare",
-                                    )
-                                else:
-                                    await self.log(
-                                        platform,
-                                        f"挂单 {oid or '-'} 无韩网第4价，"
-                                        f"沿用 DD373 反算 {tgt}",
+                                        f"挂单 {oid or '-'} 跳过比价："
+                                        "请填写「比价第几」",
                                         level="warn",
                                         action="compare",
                                     )
+                                    pick_note = (how2 or "") + "·未填比价第几"
+                                else:
+                                    p_ref, _ = ta2_kr_ref_unit(
+                                        listing_dicts,
+                                        filter_sellers=job.get("filter_sellers")
+                                        or "",
+                                        my_name=my_name,
+                                        exclude_titles=job.get("exclude_titles")
+                                        or "",
+                                        platform=platform,
+                                        rank=kr_compare_rank,
+                                        min_unit_100man=kr_min_unit,
+                                    )
+                                    if p_ref is not None:
+                                        tgt, pick_note = ta2_pick_vs_kr(
+                                            dd373_target=int(t2),
+                                            kr_ref=p_ref,
+                                            platform=platform,
+                                            how_dd373=how2,
+                                            min_unit_100man=kr_min_unit,
+                                            rank=kr_compare_rank,
+                                        )
+                                        await self.log(
+                                            platform,
+                                            f"挂单 {oid or '-'} 选源: "
+                                            f"DD373反算={int(t2)} "
+                                            f"韩网第{kr_compare_rank}={int(p_ref)} → {tgt} "
+                                            f"（{pick_note}）",
+                                            action="compare",
+                                        )
+                                    else:
+                                        await self.log(
+                                            platform,
+                                            f"挂单 {oid or '-'} 无韩网第{kr_compare_rank}价，"
+                                            f"沿用 DD373 反算 {tgt}",
+                                            level="warn",
+                                            action="compare",
+                                        )
                     # Mania：写入前再强制个位进十（防 587 被写成 580）
                     if platform == "itemmania" and tgt > 0:
                         from core.pricing import mania_round_price

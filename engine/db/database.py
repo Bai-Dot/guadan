@@ -94,6 +94,7 @@ class Database:
             "fx_rate_itemmania": "",
             "ta2_cum_qty_max": "5",
             "ta2_kr_min_unit_100man": "400",
+            "ta2_kr_compare_rank": "",
             "hang_unit_prices_itembay": "{}",
             "hang_unit_prices_itemmania": "{}",
             "hang_quantities_itembay": "{}",
@@ -109,6 +110,11 @@ class Database:
                 await self.db.execute(
                     "INSERT INTO settings(key, value) VALUES(?, ?)", (k, v)
                 )
+        # 比价第几不再默认 4：清空历史默认值，须自行填写
+        await self.db.execute(
+            "UPDATE settings SET value='' "
+            "WHERE key='ta2_kr_compare_rank' AND value='4'"
+        )
         # 去掉历史强制的 1–5 分钟随机间隔
         await self.db.execute(
             "INSERT INTO settings(key, value) VALUES('interval_min_sec', '0') "

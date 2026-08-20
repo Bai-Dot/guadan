@@ -6,10 +6,10 @@ import {
   TA2_KR_MIN_UNIT_100MAN_DEFAULT,
   normalizeCumQtyMax,
   normalizeKrMinUnit,
+  normalizeKrCompareRank,
 } from "../lib/ta2Qty";
 import { formatQtyRange } from "../lib/qty";
 import { fmt, fmtUnit, presetLabel } from "../lib/format";
-import { orderKey } from "../lib/orders";
 
 export function useEngine() {
   const clientRef = useRef(null);
@@ -73,17 +73,16 @@ export function useEngine() {
   const [listQtyMax, setListQtyMax] = useState("10억");
   const [listTitle, setListTitle] = useState("");
   const [listDesc, setListDesc] = useState("");
-  const [listUnit, setListUnit] = useState("");
   const [listTradeUnit, setListTradeUnit] = useState(1000); // 100 | 1000（万당）
-  const [listTotal, setListTotal] = useState("");
-  const [listHow, setListHow] = useState("");
   const [listChar, setListChar] = useState("");
   const [listMsg, setListMsg] = useState("");
   const [cumQtyMax, setCumQtyMax] = useState(TA2_CUM_QTY_MAX_DEFAULT);
   const [krMinUnit, setKrMinUnit] = useState(
     String(TA2_KR_MIN_UNIT_100MAN_DEFAULT)
   );
+  const [krCompareRank, setKrCompareRank] = useState("");
   const [autoListRunning, setAutoListRunning] = useState(false);
+  const [autoListResumeServers, setAutoListResumeServers] = useState([]);
   const [orderUnitPrices, setOrderUnitPrices] = useState({
     itembay: {},
     itemmania: {},
@@ -229,6 +228,13 @@ export function useEngine() {
         setCumQtyMax(normalizeCumQtyMax(state.settings.ta2_cum_qty_max));
         if (state.settings.ta2_kr_min_unit_100man != null) {
           setKrMinUnit(normalizeKrMinUnit(state.settings.ta2_kr_min_unit_100man));
+        }
+        if (state.settings.ta2_kr_compare_rank != null) {
+          setKrCompareRank(
+            normalizeKrCompareRank(state.settings.ta2_kr_compare_rank)
+          );
+        } else {
+          setKrCompareRank("");
         }
         const loadHangMap = (raw) => {
           if (!raw) return {};
@@ -638,13 +644,24 @@ export function useEngine() {
     await call("platform.refresh_orders", { platform: activePlatform });
   };
 
-  const runAutoList = async () => {
+  const runAutoList = async (serversOverride = null) => {
     if (activePlatform !== "itemmania") {
       setListMsg("自动上架目前仅支持 Itemmania");
       return;
     }
-    if (!listServers.length) {
-      setListMsg("请至少选择一个区服");
+    const targets = (
+      Array.isArray(serversOverride) && serversOverride.length
+        ? serversOverride
+        : listServers
+    )
+      .map((s) => String(s || "").trim())
+      .filter(Boolean);
+    if (!targets.length) {
+      setListMsg(
+        Array.isArray(serversOverride)
+          ? "没有可继续的区服"
+          : "请至少选择一个区服"
+      );
       return;
     }
     if (autoListRunning) {
@@ -652,23 +669,18 @@ export function useEngine() {
       return;
     }
     const tradeUnit = listTradeUnit === 100 ? 100 : 1000;
-    const sharedRaw = Number(listUnit);
-    // 统一单价按当前下拉口径填写；引擎内部用千万口径
-    const sharedCheonman =
-      sharedRaw > 0
-        ? tradeUnit === 100
-          ? Math.round(sharedRaw * 10)
-          : Math.round(sharedRaw)
-        : 0;
+    const isContinue = Array.isArray(serversOverride) && serversOverride.length > 0;
+    if (!isContinue) setAutoListResumeServers([]);
     await call("settings.update", {
       live_trade_enabled: liveTrade ? "1" : "0",
       dry_run_enabled: dryRun ? "1" : "0",
     });
     setListQuotes([]);
     setListMsg(
-      liveTrade && !dryRun
-        ? `实盘：逐服算价上架（${listServers.length}）…`
-        : `Dry-run：逐服算价试填（${listServers.length}）…`
+      (isContinue ? "继续" : "") +
+        (liveTrade && !dryRun
+          ? `实盘：逐服算价上架（${targets.length}）…`
+          : `Dry-run：逐服算价试填（${targets.length}）…`)
     );
     setAutoListRunning(true);
     try {
@@ -676,9 +688,9 @@ export function useEngine() {
       const res = await clientRef.current?.send("auto_list.run", {
         platform: "itemmania",
         label: serverLabel || "塔2",
-        servers: listServers,
+        servers: targets,
         quantity: listQty.trim() || "1억~10억",
-        unit_price: sharedCheonman,
+        unit_price: 0,
         unit_prices: {},
         trade_unit: tradeUnit,
         title: listTitle.trim(),
@@ -708,23 +720,23 @@ export function useEngine() {
       const okN = results.filter((r) => r.ok).length;
       const failN = results.length - okN;
       const pauseN = results.filter((r) => r.aborted).length;
-      const firstOk = results.find((r) => r.ok && r.unit_price);
-      if (firstOk?.unit_price) {
-        const d = toDisplay(firstOk.unit_price);
-        if (d) setListUnit(String(d));
-      }
-      if (firstOk?.total_price) setListTotal(String(firstOk.total_price));
+      const remaining = results
+        .filter((r) => r.aborted)
+        .map((r) => String(r.server || "").trim())
+        .filter(Boolean);
+      setAutoListResumeServers(remaining);
       if (res?.aborted) {
         setListMsg(
           `已暂停：成功 ${okN} · 未做 ${pauseN}` +
             (failN - pauseN > 0 ? ` · 失败 ${failN - pauseN}` : "") +
-            ` · ${tradeUnit}万당`
+            ` · ${tradeUnit}만당` +
+            (remaining.length ? ` · 可继续 ${remaining.length} 服` : "")
         );
       } else if (res?.ok || okN > 0) {
         setListMsg(
           (res?.dry_run ? "Dry-run 完成：" : "上架完成：") +
             `成功 ${okN} / 失败 ${failN}` +
-            ` · ${tradeUnit}万당` +
+            ` · ${tradeUnit}만당` +
             (failN
               ? " · " +
                 results
@@ -746,6 +758,14 @@ export function useEngine() {
     } finally {
       setAutoListRunning(false);
     }
+  };
+
+  const continueAutoList = async () => {
+    if (!autoListResumeServers.length) {
+      setListMsg("没有可继续的区服（请先上架并暂停，留下未完成区服）");
+      return;
+    }
+    await runAutoList(autoListResumeServers);
   };
 
   const pauseAutoList = async () => {
@@ -848,14 +868,8 @@ export function useEngine() {
     setListTitle,
     listDesc,
     setListDesc,
-    listUnit,
-    setListUnit,
     listTradeUnit,
     setListTradeUnit,
-    listTotal,
-    setListTotal,
-    listHow,
-    setListHow,
     listChar,
     setListChar,
     listMsg,
@@ -864,6 +878,8 @@ export function useEngine() {
     setCumQtyMax,
     krMinUnit,
     setKrMinUnit,
+    krCompareRank,
+    setKrCompareRank,
     listQty,
     activeJob,
     serverLabel,
@@ -876,14 +892,15 @@ export function useEngine() {
     stopMonitor,
     refreshMonitor,
     applyFilters,
-    orderKey,
     hideOrders,
     showOrders,
     deleteOrders,
     repriceOrders,
     runAutoList,
+    continueAutoList,
     pauseAutoList,
     autoListRunning,
+    autoListResumeServers,
     toggleOrderSelected,
     selectListServers,
     toggleListServer,

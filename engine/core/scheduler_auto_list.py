@@ -22,58 +22,6 @@ def _paused_row(server: str, *, dry_run: bool) -> dict[str, Any]:
 
 
 class AutoListMixin:
-    async def preview_auto_list(
-        self,
-        *,
-        platform: str = "itemmania",
-        label: str = "塔2",
-        server: str = "",
-        quantity: str = "1억",
-    ) -> dict[str, Any]:
-        """拉同服行情 + DD373，给出建议单价（可改后再上架）."""
-        batch = await self._batch_auto_list_prices(
-            platform=platform,
-            label=label,
-            servers=[server] if server else [],
-            quantity=quantity,
-        )
-        if not batch.get("ok"):
-            return {
-                "ok": False,
-                "error": batch.get("error") or "算价失败",
-                "how": batch.get("how") or "",
-                "fx_rate": batch.get("fx_rate"),
-                "dd373_unit": None,
-                "market_count": int(batch.get("market_count") or 0),
-            }
-        prices = batch.get("prices") or {}
-        srv = (server or "").strip()
-        row = prices.get(srv) if srv else None
-        if not row and prices:
-            row = next(iter(prices.values()))
-        if not row or not row.get("ok"):
-            return {
-                "ok": False,
-                "error": (row or {}).get("error")
-                or "无法计算建议价：请填 Mania 汇率并确认区服有行情/DD373",
-                "how": (row or {}).get("how") or "",
-                "fx_rate": batch.get("fx_rate"),
-                "dd373_unit": (row or {}).get("dd373_unit"),
-                "market_count": int(batch.get("market_count") or 0),
-            }
-        return {
-            "ok": True,
-            "label": label,
-            "server": srv,
-            "quantity": quantity or "1억",
-            "unit_price": int(row["unit_price"]),
-            "total_price": int(row.get("total_price") or 0),
-            "how": str(row.get("how") or ""),
-            "fx_rate": batch.get("fx_rate"),
-            "dd373_unit": row.get("dd373_unit"),
-            "market_count": int(batch.get("market_count") or 0),
-        }
-
     async def _batch_auto_list_prices(
         self,
         *,

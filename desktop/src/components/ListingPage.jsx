@@ -4,6 +4,7 @@ import {
   TA2_CUM_QTY_MAX_OPTIONS,
   normalizeCumQtyMax,
   normalizeKrMinUnit,
+  normalizeKrCompareRank,
   ta2CumQtyBand,
   needsKrCompare,
 } from "../lib/ta2Qty";
@@ -33,7 +34,7 @@ function isMaServer(o) {
 }
 
 function selectOrderIds(orders, pred) {
-  return orders
+  return (orders || [])
     .filter(isParticipatingOrder)
     .filter(pred)
     .map(orderKey)
@@ -68,11 +69,9 @@ export default function ListingPage({
   logs,
   call,
   platformStatus,
-  monitorUrl: _monitorUrl,
   setMonitorUrl,
   activePlatform,
   setActivePlatform,
-  activeJobId: _activeJobId,
   setActiveJobId,
   dryRun,
   setDryRun,
@@ -90,7 +89,8 @@ export default function ListingPage({
   setCumQtyMax,
   krMinUnit,
   setKrMinUnit,
-  selectedOrders: _selectedOrders,
+  krCompareRank,
+  setKrCompareRank,
   setSelectedOrders,
   myOrdersForListing,
   selectedForPlatform,
@@ -283,7 +283,7 @@ export default function ListingPage({
                 ta2_cum_qty_max: String(next),
               });
             }}
-            title="各区间均比价：滤假单后取韩网第4；DD>第4用DD、DD=第4挂第4不减10、DD<第4则第4−10；DD换算100만<阈值则跟第4−10"
+            title={`各区间均比价：滤假单后取韩网第${krCompareRank || "n"}；DD>第${krCompareRank || "n"}用DD、DD=则挂该档不减10、DD<则该档−10；DD换算100만<阈值则跟该档−10`}
           >
             {TA2_CUM_QTY_MAX_OPTIONS.map((n) => (
               <option key={n} value={n}>
@@ -294,8 +294,29 @@ export default function ListingPage({
           <span className="al-hint-inline">
             当前 {ta2CumQtyBand(cumQtyMax)}
             {needsKrCompare(cumQtyMax)
-              ? " · 比价选源（DD=第4不减10；DD<第4则第4−10）"
+              ? ` · 比价选源（第${krCompareRank || "n"}；相等不减10）`
               : " · 不比价，直接 DD373 反算"}
+          </span>
+          <span className="al-label">比价第几:</span>
+          <input
+            className="al-input al-input-sm"
+            type="number"
+            min="1"
+            step="1"
+            value={krCompareRank}
+            onChange={(e) => setKrCompareRank(e.target.value)}
+            onBlur={async () => {
+              const next = normalizeKrCompareRank(krCompareRank);
+              setKrCompareRank(next);
+              await call("settings.update", {
+                ta2_kr_compare_rank: next,
+              });
+            }}
+            title="滤假单后按单价从低到高取第几档与 DD373 比价；必须填写，无默认"
+            placeholder="必填"
+          />
+          <span className="al-hint-inline">
+            {krCompareRank ? `韩网第${krCompareRank}` : "未填"}
           </span>
           <span className="al-label">假单过滤:</span>
           <input
@@ -312,7 +333,7 @@ export default function ListingPage({
                 ta2_kr_min_unit_100man: next,
               });
             }}
-            title="100만당 低于此值视为假单并过滤；同时 DD 换算低于此值则跟韩网第4−10。填 0 不过滤"
+            title={`100만당 低于此值视为假单并过滤；同时 DD 换算低于此值则跟韩网第${krCompareRank || "n"}−10。填 0 不过滤`}
             placeholder="400"
           />
           <span className="al-hint-inline">
@@ -326,7 +347,7 @@ export default function ListingPage({
             value={excludeTitles}
             onChange={(e) => setExcludeTitles(e.target.value)}
             placeholder="排除标题，多个用逗号分隔"
-            title="标题相同的行情挂单跳过，再从其余中取第4价"
+            title={`标题相同的行情挂单跳过，再从其余中取第${krCompareRank || "n"}价`}
           />
           <button
             className="al-btn al-btn-light"
@@ -346,13 +367,13 @@ export default function ListingPage({
             ✕ 清除
           </button>
           <span className="al-hint-inline">
-            标题相同则跳过该单，再选其余第4价；多个标题用 , 或 ， 分隔
+            标题相同则跳过该单，再选其余第{krCompareRank || "n"}价；多个标题用 , 或 ， 分隔
           </span>
         </div>
         <div className="al-box-foot">
           塔2 ·{" "}
           {needsKrCompare(cumQtyMax)
-            ? `累计>${ta2CumQtyBand(cumQtyMax)}：DD&gt;第4用DD、DD=第4挂第4不减10、DD&lt;第4则第4−10（假单滤100만당&lt;${krMinUnit || 0}；DD换算&lt;${krMinUnit || 0}跟第4−10）`
+            ? `累计>${ta2CumQtyBand(cumQtyMax)}：DD&gt;第${krCompareRank || "n"}用DD、DD=则挂该档不减10、DD&lt;则该档−10（假单滤100만당&lt;${krMinUnit || 0}；DD换算&lt;${krMinUnit || 0}跟第${krCompareRank || "n"}−10）`
             : `仅 DD373 累计>${ta2CumQtyBand(cumQtyMax)}反算（不比价）`}
           ；其它游戏须行情&gt;DD373。挂单一单一单显示改价。单价列灰字是当前价占位，须点入后真正输入才按手动价改；留空则自动算价。请先填汇率并勾选挂单
         </div>

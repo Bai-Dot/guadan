@@ -187,6 +187,7 @@ def test_ta2_dd373_kr_pick():
         platform="itembay",
         require_above_dd373=True,
         cum_qty_max=500_000_000,
+        kr_compare_rank=4,
     )
     assert d2_ok.action == "dry_run"
     assert d2_ok.target == 12030
@@ -204,6 +205,7 @@ def test_ta2_dd373_kr_pick():
         platform="itembay",
         require_above_dd373=True,
         cum_qty_max=500_000_000,
+        kr_compare_rank=4,
     )
     assert d2b.action == "dry_run"
     assert d2b.target == 7290
@@ -242,6 +244,7 @@ def test_ta2_dd373_kr_pick():
         platform="itembay",
         require_above_dd373=True,
         cum_qty_max=500_000_000,
+        kr_compare_rank=4,
     )
     assert d2f.target == 7290
     assert "选韩网" in d2f.reason
@@ -273,6 +276,7 @@ def test_ta2_dd373_kr_pick():
         platform="itembay",
         require_above_dd373=True,
         cum_qty_max=500_000_000,
+        kr_compare_rank=4,
     )
     assert d3b.action == "skip"
     assert "需韩站比价" in d3b.reason
@@ -317,13 +321,13 @@ def test_ta2_pick_vs_kr():
     from core.pricing import ta2_pick_vs_kr
 
     tgt, how = ta2_pick_vs_kr(
-        dd373_target=8000, kr_ref=7200, platform="itembay", how_dd373="DD373"
+        dd373_target=8000, kr_ref=7200, platform="itembay", how_dd373="DD373", rank=4
     )
     assert tgt == 8000
     assert "选DD373" in how
 
     tgt2, how2 = ta2_pick_vs_kr(
-        dd373_target=7000, kr_ref=7200, platform="itembay", how_dd373="DD373"
+        dd373_target=7000, kr_ref=7200, platform="itembay", how_dd373="DD373", rank=4
     )
     assert tgt2 == 7190
     assert "选韩网" in how2
@@ -331,7 +335,7 @@ def test_ta2_pick_vs_kr():
 
     # 相等 → 挂韩网第4，不减10
     tgt3, how3 = ta2_pick_vs_kr(
-        dd373_target=7200, kr_ref=7200, platform="itembay"
+        dd373_target=7200, kr_ref=7200, platform="itembay", rank=4
     )
     assert tgt3 == 7200
     assert "选韩网" in how3
@@ -339,7 +343,7 @@ def test_ta2_pick_vs_kr():
 
     # DD 反算成 100만당 <400（千万 3500→350）→ 强制跟韩网，即使 DD>第4
     tgt4, how4 = ta2_pick_vs_kr(
-        dd373_target=3500, kr_ref=3000, platform="itembay", how_dd373="DD373"
+        dd373_target=3500, kr_ref=3000, platform="itembay", how_dd373="DD373", rank=4
     )
     assert tgt4 == 2990
     assert "DD换算350<400" in how4
@@ -745,13 +749,14 @@ def test_exclude_titles_skips_for_fourth():
         },
     ]
     # 不排除：第4=7300
-    p0, _ = ta2_kr_ref_unit(rows, platform="itemmania")
+    p0, _ = ta2_kr_ref_unit(rows, platform="itemmania", rank=4)
     assert p0 == 7300
     # 排除假标题：跳过7000，剩余第4=7400
     p1, kept = ta2_kr_ref_unit(
         rows,
         exclude_titles="안전저렴키나~1억~5억~200%안전거래，dummy",
         platform="itemmania",
+        rank=4,
     )
     assert p1 == 7400
     assert all(

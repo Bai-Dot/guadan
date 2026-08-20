@@ -12,7 +12,6 @@ from core.pricing import (
     TA2_CUMULATIVE_QTY_THRESHOLD,
     TA2_CUMULATIVE_QTY_MIN,
     TA2_CUMULATIVE_QTY_STEP,
-    TA2_PLATFORM_COMPARE_RANK,
     filter_listings_by_min_qty,
     filter_listings_by_min_unit,
     listing_quantity,
@@ -44,7 +43,7 @@ _SKIP_SERVER_KEYS = {
 def nth_sorted_unit(
     units: list[float],
     *,
-    n: int = 5,
+    n: int = 1,
 ) -> float | None:
     """Ascending pick the n-th unit price (1-based). If fewer than n, use last."""
     vals = sorted(u for u in units if u is not None and u > 0)
@@ -139,9 +138,16 @@ def ta2_unit_by_cumulative_qty(
     return round(picked, 6)
 
 
-def _platform_sell_rank(label: str) -> int:
-    """韩站参考价档位（塔2 → 第4低价；各区间选源与比价面板同口径）."""
-    return TA2_PLATFORM_COMPARE_RANK if (label or "") == "塔2" else 1
+def _platform_sell_rank(
+    label: str, *, kr_compare_rank: int | None = None
+) -> int | None:
+    """韩站参考价档位（塔2 → 须填写第 n；未填返回 None）。"""
+    if (label or "") != "塔2":
+        return 1
+    if kr_compare_rank is None:
+        return None
+    n = int(kr_compare_rank)
+    return n if n >= 1 else None
 
 
 def _dd373_buy_rank(label: str) -> int:
@@ -177,8 +183,11 @@ def _server_platform_unit(
     units: list[float],
     *,
     label: str,
+    kr_compare_rank: int | None = None,
 ) -> float | None:
-    rank = _platform_sell_rank(label)
+    rank = _platform_sell_rank(label, kr_compare_rank=kr_compare_rank)
+    if rank is None:
+        return None
     if rank <= 1:
         return min(units) if units else None
     return nth_sorted_unit(units, n=rank)
@@ -437,6 +446,7 @@ def build_compare(
     platform: str = "",
     cum_qty_max: int | None = None,
     min_unit_100man: int | None = None,
+    kr_compare_rank: int | None = None,
 ) -> dict[str, Any]:
     """Build compare payload for UI blue panel.
 
@@ -447,6 +457,7 @@ def build_compare(
     KR floor unit price — UI applies user FX rate and filters.
     ``cum_qty_max``：塔2 DD373 累计优先上限（绝对值）.
     ``min_unit_100man``：假单过滤阈值（100만당），None 用默认，0 不过滤.
+    ``kr_compare_rank``：韩网第几低价，未填则塔2无韩站参考档。
     """
     is_ta2 = (label or "") == "塔2"
     max_th = _cum_qty_max_abs(cum_qty_max)
@@ -456,6 +467,15 @@ def build_compare(
         if min_unit_100man is None
         else max(0, int(min_unit_100man))
     )
+    if kr_compare_rank is None:
+        rank_n = None
+    else:
+        try:
+            rank_n = int(kr_compare_rank)
+        except (TypeError, ValueError):
+            rank_n = None
+        if rank_n is not None and rank_n < 1:
+            rank_n = None
 
     pl = _prepare_compare_listings(
         platform_listings or [],
@@ -466,7 +486,7 @@ def build_compare(
     dl = _prepare_compare_listings(
         dd373_listings or [], label=label, platform="dd373"
     )
-    sell_rank = _platform_sell_rank(label)
+    sell_rank = _platform_sell_rank(label, kr_compare_rank=rank_n)
     buy_rank = _dd373_buy_rank(label)
 
     pl_by = _index_by_server(pl, _platform_unit)
@@ -489,7 +509,9 @@ def build_compare(
         and normalize_server_key(_listing_server(x)) not in _SKIP_SERVER_KEYS
     ]
     sell_units = [u for u in (_platform_unit(x) for x in pl) if u and u > 0]
-    global_sell = _server_platform_unit(filtered_sell or sell_units, label=label)
+    global_sell = _server_platform_unit(
+        filtered_sell or sell_units, label=label, kr_compare_rank=rank_n
+    )
 
     rows: list[dict[str, Any]] = []
 
@@ -497,9 +519,13 @@ def build_compare(
         match_mode = "server"
         used_pl = [row for key in matched for _, row in pl_by[key]]
         used_dl = [row for key in matched for _, row in dl_by[key]]
-        sell = nth_sorted_unit(
-            [u for key in matched for u, _ in pl_by[key]],
-            n=sell_rank,
+        sell = (
+            nth_sorted_unit(
+                [u for key in matched for u, _ in pl_by[key]],
+                n=sell_rank,
+            )
+            if sell_rank is not None
+            else None
         )
         if is_ta2:
             buy, buy_cum_th, _ = ta2_dd373_buy_unit(
@@ -513,7 +539,9 @@ def build_compare(
 
         def _server_ref(key: str) -> float | None:
             return _server_platform_unit(
-                [u for u, _ in pl_by[key]], label=label
+                [u for u, _ in pl_by[key]],
+                label=label,
+                kr_compare_rank=rank_n,
             )
 
         best_key = min(
