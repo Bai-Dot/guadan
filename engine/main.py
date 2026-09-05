@@ -59,6 +59,7 @@ class Engine:
             "itemmania": [],
             "dd373": [],
         }
+        self._login_tasks: dict[str, asyncio.Task[Any]] = {}
 
     async def start(self) -> None:
         await self.db.connect()
@@ -127,13 +128,11 @@ class Engine:
                 req_id = data.get("id")
                 action = data.get("action") or ""
                 payload = data.get("payload") or {}
-                # 长任务后台跑，才能并发收到 auto_list.pause
-                if action in ("auto_list.run",):
-                    asyncio.create_task(
-                        self._handle_command(ws, req_id, action, payload)
-                    )
-                else:
-                    await self._handle_command(ws, req_id, action, payload)
+                # 全部命令异步执行：挂单改价/显示/刷新等会卡数分钟，
+                # 若 await 在收包循环里，整窗像「未响应」（停不了、点不动）。
+                asyncio.create_task(
+                    self._handle_command(ws, req_id, action, payload)
+                )
         finally:
             self.clients.discard(ws)
 
@@ -217,6 +216,62 @@ class Engine:
             "markets": self.scheduler.get_last_market(),
         }
 
+    async def _try_attach_browser(
+        self, adapter: Any, *, foreground: bool = False
+    ) -> bool:
+        """Reuse existing Chromium without closing or relaunching."""
+        if not hasattr(adapter, "ensure_browser"):
+            return False
+        from adapters.browser_util import (
+            bind_active_page,
+            cdp_port_open,
+            profile_cdp_port,
+            session_alive,
+            show_browser_window,
+            try_reconnect_over_cdp,
+            wire_browser_session,
+        )
+
+        bind_active_page(
+            adapter,
+            getattr(adapter, "_context", None),
+            getattr(adapter, "_page", None),
+        )
+        page = getattr(adapter, "_page", None)
+        ctx = getattr(adapter, "_context", None)
+        if page and await session_alive(ctx, page):
+            if foreground:
+                await show_browser_window(page)
+            return True
+        profile = getattr(adapter, "profile_path", None)
+        if profile:
+            reconnected = await try_reconnect_over_cdp(profile)
+            if reconnected:
+                adapter._pw, adapter._context, adapter._page = reconnected
+                wire_browser_session(adapter)
+                bind_active_page(adapter, adapter._context, adapter._page)
+                page = getattr(adapter, "_page", None)
+                if page and await session_alive(adapter._context, page):
+                    if foreground:
+                        await show_browser_window(page)
+                    return True
+            # Chromium still running — do not kill/relaunch on refresh
+            if cdp_port_open(profile_cdp_port(profile)):
+                return False
+        return await adapter.ensure_browser(
+            headless=False, foreground=foreground, force=False
+        )
+
+    async def _ensure_user_browser(
+        self, adapter: Any, *, foreground: bool = False
+    ) -> bool:
+        """Attach or launch browser (login / 启动浏览器)."""
+        if await self._try_attach_browser(adapter, foreground=foreground):
+            return True
+        return await adapter.ensure_browser(
+            headless=False, foreground=foreground, force=True
+        )
+
     async def _fill_my_name(self, platform: str, nick: str) -> None:
         """Fill empty「我的名字」with Itembay seller nick (e.g. rbjardin23).
 
@@ -254,6 +309,7 @@ class Engine:
         if action in (
             "platform.login",
             "platform.start_browser",
+            "platform.stop_browser",
             "platform.status",
             "platform.refresh_orders",
             "platform.hide_orders",
@@ -408,11 +464,44 @@ class Engine:
             adapter = self.adapters.get(platform)
             if not adapter:
                 raise ValueError(f"unknown platform: {platform}")
-            from db.credentials import get_cred
+            from db.credentials import cred_path, get_cred
 
             cred = get_cred(platform)
             user = payload.get("username") or cred.get("username") or ""
             pwd = payload.get("password") or cred.get("password") or ""
+            if not str(user).strip() or not str(pwd).strip():
+                from db.credentials import (
+                    _migrate_credentials_if_needed,
+                    cred_path,
+                    get_cred,
+                    load_credentials,
+                )
+
+                path = cred_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _migrate_credentials_if_needed(path)
+                cred = get_cred(platform)
+                user = payload.get("username") or cred.get("username") or ""
+                pwd = payload.get("password") or cred.get("password") or ""
+            if not str(user).strip() or not str(pwd).strip():
+                path = cred_path()
+                try:
+                    if not path.exists():
+                        load_credentials()
+                    import subprocess
+
+                    subprocess.Popen(
+                        ["explorer", str(path.parent)],
+                        shell=False,
+                    )
+                except Exception:
+                    pass
+                raise ValueError(
+                    f"未配置 {platform} 账号密码。\n"
+                    f"已打开配置文件夹，请编辑 credentials.json 后重试：\n"
+                    f"{path}\n\n"
+                    f"也可把 credentials.json 放在便携版 exe 同目录。"
+                )
             await self.scheduler.log(
                 platform,
                 f"正在登录账号 {user or '(未配置)'}，如遇验证码请在浏览器中完成…",
@@ -425,7 +514,33 @@ class Engine:
                 },
             )
             try:
-                status = await adapter.login(username=user, password=pwd)
+                plat_key = str(platform or "")
+                existing = self._login_tasks.get(plat_key)
+                if existing is not None and not existing.done():
+                    await self.scheduler.log(
+                        platform,
+                        "登录进行中，请在浏览器完成验证码…",
+                        action="login",
+                    )
+                    status = await existing
+                else:
+                    async def _login_job() -> dict[str, Any]:
+                        return await adapter.login(username=user, password=pwd)
+
+                    task = asyncio.create_task(_login_job())
+                    self._login_tasks[plat_key] = task
+                    try:
+                        status = await task
+                    except asyncio.CancelledError:
+                        status = {
+                            "logged_in": False,
+                            "username": "",
+                            "balance": "",
+                            "cancelled": True,
+                        }
+                    finally:
+                        if self._login_tasks.get(plat_key) is task:
+                            self._login_tasks.pop(plat_key, None)
             except Exception as exc:
                 await self.scheduler.log(
                     platform,
@@ -433,6 +548,14 @@ class Engine:
                     success=False,
                 )
                 raise
+            if status.get("fill_failed"):
+                await self.scheduler.log(
+                    platform,
+                    status.get("error")
+                    or "已读取账号，但未能自动填入登录框，请在浏览器手动填写",
+                    success=False,
+                    action="login",
+                )
             nick = (status.get("username") or "").strip()
             # Prefer seller nick from page; keep login id only if nick missing
             await self.db.upsert_account(
@@ -468,7 +591,7 @@ class Engine:
                 raise ValueError(f"unknown platform: {platform}")
             if not hasattr(adapter, "ensure_browser"):
                 raise ValueError(f"platform has no browser: {platform}")
-            force = bool(payload.get("force"))
+            force = bool(payload.get("force", False))
             home_urls = {
                 "itembay": "https://www.itembay.com/",
                 "itemmania": "https://www.itemmania.com/",
@@ -480,20 +603,44 @@ class Engine:
                 action="browser",
             )
             try:
-                if force and hasattr(adapter, "close"):
-                    await adapter.close()
-                await adapter.ensure_browser(headless=False, foreground=True)
+                from adapters.browser_util import (
+                    clear_profile_locks,
+                    session_alive,
+                )
+
+                ctx = getattr(adapter, "_context", None)
+                page = getattr(adapter, "_page", None)
+                alive = await session_alive(ctx, page)
+                if force and not alive:
+                    if hasattr(adapter, "close"):
+                        await adapter.close()
+                    profile = getattr(adapter, "profile_path", None)
+                    if profile:
+                        clear_profile_locks(profile)
+                from adapters.browser_util import dismiss_restore_bubble
+
+                await adapter.ensure_browser(
+                    headless=False, foreground=True, force=True
+                )
                 url = home_urls.get(str(platform or ""))
-                if url:
+                if url and adapter.page:
                     try:
                         await adapter.page.goto(
                             url,
                             wait_until="domcontentloaded",
                             timeout=45000,
                         )
-                    except Exception:
-                        pass
-                status = await adapter.check_status(navigate=False)
+                        await dismiss_restore_bubble(adapter.page)
+                    except Exception as nav_exc:
+                        await self.scheduler.log(
+                            platform,
+                            f"打开首页失败: {nav_exc}",
+                            level="warn",
+                            action="browser",
+                        )
+                status = await adapter.check_status(
+                    navigate=False, launch_browser=False
+                )
             except Exception as exc:
                 await self.scheduler.log(
                     platform,
@@ -522,14 +669,39 @@ class Engine:
                 action="browser",
                 success=True,
             )
-            return {"ok": True, "restarted": force, **status}
+            return {"ok": True, "restarted": True, **status}
+
+        if action == "platform.stop_browser":
+            platform = str(payload.get("platform") or "").strip()
+            adapter = self.adapters.get(platform)
+            if not adapter:
+                raise ValueError(f"unknown platform: {platform}")
+            prev = self._login_tasks.pop(platform, None)
+            if prev and not prev.done():
+                prev.cancel()
+                try:
+                    await prev
+                except asyncio.CancelledError:
+                    pass
+            adapter._browser_suppressed = True
+            if hasattr(adapter, "close"):
+                await adapter.close()
+            await self.scheduler.log(
+                platform,
+                "浏览器已关闭（不会再自动打开）",
+                action="browser",
+                success=True,
+            )
+            return {"ok": True}
 
         if action == "platform.status":
             platform = payload.get("platform")
             adapter = self.adapters.get(platform)
             if not adapter:
                 raise ValueError(f"unknown platform: {platform}")
-            status = await adapter.check_status()
+            status = await adapter.check_status(
+                navigate=False, launch_browser=False
+            )
             nick = (status.get("username") or "").strip()
             await self.db.upsert_account(
                 platform,
@@ -554,14 +726,39 @@ class Engine:
             adapter = self.adapters.get(platform)
             if not adapter:
                 raise ValueError(f"unknown platform: {platform}")
-            # Refresh balance from my page when possible
-            status: dict = {}
             try:
-                status = await adapter.check_status(navigate=True)  # type: ignore[call-arg]
+                if not await self._try_attach_browser(adapter):
+                    raise RuntimeError(
+                        "无法连接浏览器。请先点「关闭浏览器」，再点「登录」或「启动浏览器」，"
+                        "不要直接点刷新。"
+                    )
+                status = await adapter.check_status(
+                    navigate=True, launch_browser=False
+                )
             except TypeError:
+                if not await self._try_attach_browser(adapter):
+                    raise RuntimeError("无法连接浏览器")
                 status = await adapter.check_status()
-            except Exception:
-                status = {}
+            except Exception as exc:
+                await self.scheduler.log(
+                    platform,
+                    f"刷新挂单失败: {exc}",
+                    success=False,
+                    action="orders",
+                )
+                return {
+                    "orders": [],
+                    "logged_in": False,
+                    "error": str(exc),
+                }
+            if status.get("browser_closed"):
+                await self.scheduler.log(
+                    platform,
+                    "浏览器已关闭，请先点「启动浏览器」或「登录」",
+                    success=False,
+                    action="orders",
+                )
+                return {"orders": [], "logged_in": False, "browser_closed": True}
             if platform == "itemmania" and not status.get("logged_in"):
                 await self.scheduler.log(
                     platform,
@@ -581,7 +778,16 @@ class Engine:
                 )
             if nick:
                 await self._fill_my_name(platform, nick)
-            orders = await adapter.fetch_my_orders()
+            try:
+                orders = await adapter.fetch_my_orders()
+            except RuntimeError as exc:
+                await self.scheduler.log(
+                    platform,
+                    str(exc),
+                    success=False,
+                    action="orders",
+                )
+                return {"orders": [], "logged_in": False, "error": str(exc)}
             order_dicts = [o.to_dict() for o in orders]
             self._orders_cache[platform] = order_dicts
             if hasattr(self.scheduler, "_my_orders"):
@@ -620,6 +826,8 @@ class Engine:
             adapter = self.adapters.get(platform)
             if not adapter or not hasattr(adapter, "set_orders_visibility"):
                 raise ValueError(f"platform {platform} 不支持隐藏挂单")
+            if not await self._ensure_user_browser(adapter):
+                raise RuntimeError("浏览器未启动，请先点「启动浏览器」或「登录」")
             ids = payload.get("order_ids")
             result = await adapter.set_orders_visibility(hide=True, order_ids=ids)
             try:
@@ -653,6 +861,14 @@ class Engine:
                 action="hide",
                 success=bool(result.get("ok")),
             )
+            try:
+                await self.dispatch(
+                    "platform.refresh_orders",
+                    {"platform": platform},
+                    _locked_platform=_locked_platform or platform,
+                )
+            except Exception:
+                pass
             return result
 
         if action == "platform.show_orders":
@@ -660,6 +876,8 @@ class Engine:
             adapter = self.adapters.get(platform)
             if not adapter or not hasattr(adapter, "set_orders_visibility"):
                 raise ValueError(f"platform {platform} 不支持显示挂单")
+            if not await self._ensure_user_browser(adapter):
+                raise RuntimeError("浏览器未启动，请先点「启动浏览器」或「登录」")
             ids = payload.get("order_ids")
             result = await adapter.set_orders_visibility(hide=False, order_ids=ids)
             try:
@@ -682,6 +900,14 @@ class Engine:
                 success=bool(result.get("ok"))
                 and int(result.get("remaining") or 0) == 0,
             )
+            try:
+                await self.dispatch(
+                    "platform.refresh_orders",
+                    {"platform": platform},
+                    _locked_platform=_locked_platform or platform,
+                )
+            except Exception:
+                pass
             return result
 
         if action == "platform.delete_orders":
@@ -689,6 +915,8 @@ class Engine:
             adapter = self.adapters.get(platform)
             if not adapter or not hasattr(adapter, "delete_orders"):
                 raise ValueError(f"platform {platform} 不支持一键删除（目前仅 Itemmania）")
+            if not await self._ensure_user_browser(adapter):
+                raise RuntimeError("浏览器未启动，请先点「启动浏览器」或「登录」")
             ids = payload.get("order_ids")
             result = await adapter.delete_orders(order_ids=ids)
             try:

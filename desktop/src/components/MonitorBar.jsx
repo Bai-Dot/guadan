@@ -1,6 +1,6 @@
 import React from "react";
 
-/** 顶部监控条：开始 / 停止 / 立即刷新 */
+/** 顶部监控条：开始 / 停止 */
 export default function MonitorBar({
   label,
   url,
@@ -11,10 +11,8 @@ export default function MonitorBar({
   busy,
   onStart,
   onStop,
-  onRefresh,
   startText = "▶ 开始监控",
   stopText = "■ 停止监控",
-  refreshText = "↻ 立即刷新",
   extraActions = null,
 }) {
   return (
@@ -38,7 +36,8 @@ export default function MonitorBar({
             <button
               className="al-btn al-btn-stop"
               onClick={onStop}
-              disabled={busy}
+              disabled={false}
+              title="随时可停"
             >
               {stopText}
             </button>
@@ -51,15 +50,6 @@ export default function MonitorBar({
               {startText}
             </button>
           )
-        ) : null}
-        {onRefresh ? (
-          <button
-            className="al-btn al-btn-light"
-            onClick={onRefresh}
-            disabled={busy}
-          >
-            {refreshText}
-          </button>
         ) : null}
         {extraActions}
         {statusText != null ? (

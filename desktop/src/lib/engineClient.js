@@ -88,7 +88,7 @@ export class EngineClient {
     this.listeners.clear();
   }
 
-  send(action, payload = {}) {
+  send(action, payload = {}, opts = {}) {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("引擎未连接"));
@@ -97,12 +97,28 @@ export class EngineClient {
       const id = `c${++this._id}`;
       this.pending.set(id, { resolve, reject });
       this.ws.send(JSON.stringify({ id, type: "command", action, payload }));
+      // 挂单一键改价/上架可达数十分钟；默认 3 分钟对长任务太短 → 前端误判超时像「未响应」
+      const longActions = new Set([
+        "monitor.refresh_hang",
+        "auto_list.run",
+        "platform.hide_orders",
+        "platform.show_orders",
+        "platform.delete_orders",
+        "platform.refresh_orders",
+        "platform.login",
+      ]);
+      const timeoutMs =
+        Number(opts.timeoutMs) > 0
+          ? Number(opts.timeoutMs)
+          : longActions.has(action)
+            ? 60 * 60 * 1000
+            : 180000;
       setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           reject(new Error("请求超时"));
         }
-      }, 180000);
+      }, timeoutMs);
     });
   }
 }

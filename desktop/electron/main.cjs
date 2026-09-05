@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Menu } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, shell } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -172,6 +172,47 @@ function scheduleEngineRestart() {
   }, delay);
 }
 
+function chromiumBrowsersReady(dir) {
+  if (!dir || !fs.existsSync(dir)) return false;
+  try {
+    return fs.readdirSync(dir).some((name) => {
+      if (!name.startsWith("chromium-")) return false;
+      return fs.existsSync(
+        path.join(dir, name, "chrome-win64", "chrome.exe")
+      );
+    });
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolvePlaywrightBrowsersPath(engineCwd) {
+  const candidates = [
+    path.join(engineCwd, "dist", "guadan-engine", "ms-playwright"),
+    path.join(engineCwd, "ms-playwright"),
+  ];
+  for (const dir of candidates) {
+    if (chromiumBrowsersReady(dir)) return dir;
+  }
+  return candidates[candidates.length - 1];
+}
+
+function installDir() {
+  if (!app.isPackaged) {
+    return path.join(__dirname, "..", "..");
+  }
+  const portable = process.env.PORTABLE_EXECUTABLE_DIR;
+  if (portable) return portable;
+  return path.dirname(process.execPath);
+}
+
+function engineDataDir() {
+  return (
+    process.env.GUADAN_DATA_DIR ||
+    path.join(slotsRoot, `engine-data-${instanceSlot}`)
+  );
+}
+
 async function startEngine() {
   if (engineProc || engineStopping) return;
 
@@ -194,9 +235,7 @@ async function startEngine() {
   }
 
   // 每实例独立引擎数据 + Chromium 配置，互不影响、可并行改价
-  const dataDir =
-    process.env.GUADAN_DATA_DIR ||
-    path.join(slotsRoot, `engine-data-${instanceSlot}`);
+  const dataDir = engineDataDir();
   try {
     fs.mkdirSync(dataDir, { recursive: true });
   } catch (_) {
@@ -206,9 +245,12 @@ async function startEngine() {
     ...process.env,
     PLAYWRIGHT_BROWSERS_PATH:
       process.env.PLAYWRIGHT_BROWSERS_PATH ||
-      path.join(cwd, "ms-playwright"),
+      resolvePlaywrightBrowsersPath(cwd),
     GUADAN_DATA_DIR: dataDir,
     GUADAN_ENGINE_PORT: String(ENGINE_PORT),
+    GUADAN_INSTANCE_SLOT: String(instanceSlot),
+    GUADAN_INSTALL_DIR: installDir(),
+    PORTABLE_EXECUTABLE_DIR: process.env.PORTABLE_EXECUTABLE_DIR || "",
   };
   console.log(
     `[engine] starting slot=${instanceSlot} port=${ENGINE_PORT}: ${cmd} ${args.join(" ")}`
@@ -371,3 +413,13 @@ app.on("before-quit", () => {
 
 ipcMain.handle("engine:port", () => ENGINE_PORT);
 ipcMain.handle("engine:slot", () => instanceSlot);
+ipcMain.handle("app:open-data-dir", () => {
+  const dir = engineDataDir();
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (_) {
+    /* ignore */
+  }
+  shell.openPath(dir);
+  return dir;
+});

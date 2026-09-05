@@ -132,11 +132,11 @@ class Database:
             await self.db.commit()
         except Exception:
             pass
-        # Ensure Itembay / Itemmania / DD373 share the same 3 games for compare
+        # 仅塔2
         await self._ensure_game_jobs()
 
     async def _ensure_game_jobs(self) -> None:
-        """Ensure Itembay / Itemmania / DD373 share the same 3 games for compare."""
+        """Ensure Itembay / Itemmania / DD373 塔2 jobs exist."""
         from adapters.dd373 import DD373_JOB_URLS
 
         games = [
@@ -147,44 +147,23 @@ class Database:
                 "https://www.itembay.com/item/sell/game-3603",
             ),
             (
-                "itembay-poe2",
-                "itembay",
-                "天堂经典",
-                "https://www.itembay.com/item/sell/game-3828/type-3",
-            ),
-            (
-                "itembay-d4",
-                "itembay",
-                "sol",
-                "https://www.itembay.com/item/sell/game-4469/server-0/type-4",
-            ),
-            (
                 "itemmania-poe1",
                 "itemmania",
                 "塔2",
                 "https://www.itemmania.com/sell/list.html?search_game=5799&search_server=all&search_goods=all",
             ),
-            (
-                "itemmania-poe2",
-                "itemmania",
-                "天堂经典",
-                "https://www.itemmania.com/sell/list.html?search_game=5913&search_server=all&search_goods=all",
-            ),
-            (
-                "itemmania-d4",
-                "itemmania",
-                "sol",
-                "https://www.itemmania.com/sell/list.html?search_game=5885&search_server=all&search_goods=all",
-            ),
             ("dd373-ta2", "dd373", "塔2", DD373_JOB_URLS["dd373-ta2"]),
-            (
-                "dd373-lineage",
-                "dd373",
-                "天堂经典",
-                DD373_JOB_URLS["dd373-lineage"],
-            ),
-            ("dd373-sol", "dd373", "sol", DD373_JOB_URLS["dd373-sol"]),
         ]
+        obsolete = (
+            "itembay-poe2",
+            "itembay-d4",
+            "itemmania-poe2",
+            "itemmania-d4",
+            "dd373-lineage",
+            "dd373-sol",
+        )
+        for jid in obsolete:
+            await self.db.execute("DELETE FROM monitor_jobs WHERE id=?", (jid,))
         for jid, platform, label, url in games:
             cur = await self.db.execute(
                 "SELECT id, label, url FROM monitor_jobs WHERE id=?", (jid,)
@@ -206,6 +185,15 @@ class Database:
                     "UPDATE monitor_jobs SET label=?, url=?, platform=? WHERE id=?",
                     (label, url, platform, jid),
                 )
+        await self.db.commit()
+        from core.ta2_presets import TA2_JOB_IDS, ta2_hang_exclude_titles_csv
+
+        ta2_titles = ta2_hang_exclude_titles_csv()
+        for jid in TA2_JOB_IDS:
+            await self.db.execute(
+                "UPDATE monitor_jobs SET exclude_titles=? WHERE id=?",
+                (ta2_titles, jid),
+            )
         await self.db.commit()
 
     async def get_settings(self) -> dict[str, str]:

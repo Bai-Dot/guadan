@@ -1,22 +1,23 @@
-import { GAME_PRESETS, QTY_PRESETS } from "../constants/presets";
-import {
-  TA2_CUM_QTY_MAX_OPTIONS,
-  normalizeCumQtyMax,
-  ta2CumQtyBand,
-} from "../lib/ta2Qty";
-import { qtyRank } from "../lib/qty";
+import { normalizeCumQtyMax, ta2CumQtyBand } from "../lib/ta2Qty";
+import { patchFxRates } from "../lib/fxRates";
 import LogPanel from "./LogPanel";
+import PlatformAuthBar from "./PlatformAuthBar";
+import TradeModeToggles from "./TradeModeToggles";
+import QtyRangeSelect from "./QtyRangeSelect";
+import Ta2CumQtySelect from "./Ta2CumQtySelect";
 
 export default function AutoListPage({
   busy,
+  browserBusy,
   logs,
   call,
+  loginPlatform,
+  openDataDir,
+  startBrowser,
+  stopBrowser,
   clientRef,
   platformStatus,
   accounts,
-  setMonitorUrl,
-  activeJobId,
-  setActiveJobId,
   fxRates,
   setFxRates,
   fxSaveTimer,
@@ -63,76 +64,38 @@ export default function AutoListPage({
             value="https://www.itemmania.com/sell/?game=…"
           />
         </div>
-        <div className="al-actions">
-          <button
-            className="al-btn al-btn-light"
-            onClick={() => call("platform.login", { platform: "itemmania" })}
-            disabled={busy}
-          >
-            {platformStatus.itemmania?.logged_in
-              ? "已登 · 重新登录"
-              : "登录 Itemmania"}
-          </button>
-          <button
-            className="al-btn al-btn-light"
-            onClick={() =>
-              call("platform.start_browser", { platform: "itemmania" })
-            }
-            disabled={busy}
-            title="浏览器被关闭时可重新打开，无需重启客户端"
-          >
-            启动浏览器
-          </button>
-          <span
-            className={`al-status ${
-              platformStatus.itemmania?.logged_in ? "on" : ""
-            }`}
-          >
-            ●{" "}
-            {platformStatus.itemmania?.logged_in
-              ? `已登录 ${accounts.itemmania?.username || ""}`
-              : "未登录"}
-          </span>
-        </div>
+        <PlatformAuthBar
+          platform="itemmania"
+          platformLabel="Itemmania"
+          loggedIn={platformStatus.itemmania?.logged_in}
+          username={accounts.itemmania?.username}
+          busy={busy}
+          browserBusy={browserBusy}
+          onLogin={() => loginPlatform("itemmania")}
+          onOpenDataDir={openDataDir}
+          onStartBrowser={startBrowser}
+          onStopBrowser={stopBrowser}
+        />
       </div>
 
       <div className="al-game-row">
         <span className="al-muted">平台</span>
         <button className="al-chip active">Itemmania</button>
         <span className="al-muted">游戏</span>
-        {GAME_PRESETS.itemmania.map((g) => (
-          <button
-            key={g.id}
-            className={`al-chip ${activeJobId === g.id ? "active" : ""}`}
-            onClick={() => {
-              setActiveJobId(g.id);
-              setMonitorUrl(g.url);
-            }}
-          >
-            {g.label}
-          </button>
-        ))}
+        <button className="al-chip active">塔2</button>
         <span className="al-label">Mania 汇率:</span>
         <input
           className="al-input al-input-sm"
           value={fxRates.itemmania}
-          onChange={(e) => {
-            const value = e.target.value;
-            setFxRates((prev) => {
-              const next = { ...prev, itemmania: value };
-              if (fxSaveTimer.current) clearTimeout(fxSaveTimer.current);
-              const snapshot = next;
-              fxSaveTimer.current = setTimeout(() => {
-                clientRef.current
-                  ?.send("settings.update", {
-                    fx_rate_itembay: String(snapshot.itembay ?? ""),
-                    fx_rate_itemmania: String(snapshot.itemmania ?? ""),
-                  })
-                  .catch(() => {});
-              }, 400);
-              return next;
-            });
-          }}
+          onChange={(e) =>
+            patchFxRates(
+              setFxRates,
+              clientRef,
+              fxSaveTimer,
+              "itemmania",
+              e.target.value
+            )
+          }
           placeholder="例 0.0049"
         />
       </div>
@@ -142,30 +105,15 @@ export default function AutoListPage({
           <span className="al-ico al-ico-cfg" /> 自动上架 · Itemmania
         </div>
         <div className="al-row">
-          <label className="al-check">
-            <input
-              type="checkbox"
-              checked={dryRun}
-              onChange={(e) => {
-                const on = e.target.checked;
-                setDryRun(on);
-                if (on) setLiveTrade(false);
-              }}
-            />
-            Dry-run（只填表不点注册）
-          </label>
-          <label className="al-check">
-            <input
-              type="checkbox"
-              checked={liveTrade && !dryRun}
-              onChange={(e) => {
-                const on = e.target.checked;
-                setLiveTrade(on);
-                if (on) setDryRun(false);
-              }}
-            />
-            实盘上架
-          </label>
+          <TradeModeToggles
+            dryRun={dryRun}
+            setDryRun={setDryRun}
+            liveTrade={liveTrade}
+            setLiveTrade={setLiveTrade}
+            dryLabel="Dry-run（只填表不点注册）"
+            liveLabel="实盘上架"
+            liveRequiresDryOff
+          />
         </div>
 
         <div className="al-row">
@@ -201,43 +149,17 @@ export default function AutoListPage({
 
         <div className="al-row">
           <span className="al-label">数量:</span>
-          <select
-            className="al-input al-input-sm"
-            value={listQtyMin}
-            onChange={(e) => {
-              const v = e.target.value;
-              setListQtyMin(v);
-              if (qtyRank(v) > qtyRank(listQtyMax)) setListQtyMax(v);
-            }}
-            title="最小数量"
-          >
-            {QTY_PRESETS.map((q) => (
-              <option key={`min-${q}`} value={q}>
-                {q}
-              </option>
-            ))}
-          </select>
-          <span className="al-muted">~</span>
-          <select
-            className="al-input al-input-sm"
-            value={listQtyMax}
-            onChange={(e) => {
-              const v = e.target.value;
-              setListQtyMax(v);
-              if (qtyRank(v) < qtyRank(listQtyMin)) setListQtyMin(v);
-            }}
-            title="最大数量"
-          >
-            {QTY_PRESETS.map((q) => (
-              <option key={`max-${q}`} value={q}>
-                {q}
-              </option>
-            ))}
-          </select>
-          <span className="al-hint-inline">{listQty}</span>
+          <QtyRangeSelect
+            min={listQtyMin}
+            max={listQtyMax}
+            onMinChange={setListQtyMin}
+            onMaxChange={setListQtyMax}
+            minTitle="最小数量"
+            maxTitle="最大数量"
+            hint={listQty}
+          />
           <span className="al-label">DD累计上限:</span>
-          <select
-            className="al-input al-input-sm"
+          <Ta2CumQtySelect
             value={cumQtyMax}
             onChange={async (e) => {
               const next = normalizeCumQtyMax(e.target.value);
@@ -249,13 +171,8 @@ export default function AutoListPage({
             }}
             title="塔2 DD373 累计取价上限；池深不够时按 1 亿降到 3 亿"
           >
-            {TA2_CUM_QTY_MAX_OPTIONS.map((n) => (
-              <option key={n} value={n}>
-                {n}亿
-              </option>
-            ))}
-          </select>
-          <span className="al-hint-inline">{ta2CumQtyBand(cumQtyMax)}</span>
+            <span className="al-hint-inline">{ta2CumQtyBand(cumQtyMax)}</span>
+          </Ta2CumQtySelect>
           <span className="al-label">单价口径:</span>
           <select
             className="al-input al-input-sm"
@@ -274,8 +191,8 @@ export default function AutoListPage({
             disabled={busy || autoListRunning}
             title={
               liveTrade && !dryRun
-                ? "逐服算价后实盘上架"
-                : "逐服算价后试填表单"
+                ? "挂单同源算价后实盘上架"
+                : "挂单同源算价后试填表单"
             }
           >
             {autoListRunning
@@ -317,7 +234,7 @@ export default function AutoListPage({
             className="al-input al-input-grow"
             value={listTitle}
             onChange={(e) => setListTitle(e.target.value)}
-            placeholder="默认：下限 ~ 上限 게임머니 팝니다"
+            placeholder="默认：下限~上限 게임머니 팝니다"
           />
           <span className="al-label">角色:</span>
           <input
@@ -334,11 +251,10 @@ export default function AutoListPage({
             rows={4}
             value={listDesc}
             onChange={(e) => setListDesc(e.target.value)}
-            placeholder={
-              "写入 Itemmania「상세설명」\n例：즉시거래 가능 / 안전거래"
-            }
+            placeholder={`写入 Itemmania「상세설명」\n例：즉시거래 가능 / 안전거래`}
           />
         </div>
+
         {listQuotes.length > 0 ? (
           <div className="al-quote-list">
             {listQuotes.map((q) => (
@@ -356,11 +272,15 @@ export default function AutoListPage({
         ) : null}
         <div className="al-box-foot">
           {listMsg ||
-            `流程：登录 → 多选区服 → 数量区间与 DD 累计上限（当前 ${ta2CumQtyBand(cumQtyMax)}）→ 单价口径 → 试填/实盘。逐服按 DD373 算价上架；暂停后可「继续上架」。`}
+            `流程：登录 → 多选区服 → 数量区间与 DD 累计上限（当前 ${ta2CumQtyBand(cumQtyMax)}）→ 单价口径 → 试填/实盘。算价与自动挂单同源；暂停后可「继续上架」。`}
         </div>
       </section>
 
-      <LogPanel logs={logs} busy={busy} onClear={() => call("logs.clear")} />
+      <LogPanel
+        logs={logs}
+        busy={busy}
+        onClear={() => call("logs.clear")}
+      />
     </div>
   );
 }

@@ -5,10 +5,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from adapters.dd373 import DD373_JOB_URLS
-from core.compare import dd373_job_id_for_label, pick_dd373_unit
-from core.pricing import ta2_target_unit
-
 
 def _paused_row(server: str, *, dry_run: bool) -> dict[str, Any]:
     return {
@@ -30,102 +26,14 @@ class AutoListMixin:
         servers: list[str],
         quantity: str = "1억",
     ) -> dict[str, Any]:
-        """按 DD373 + 汇率算各服建议价（不拉韩站行情）. 可单服或少服调用."""
-        from core.pricing import split_quantity_range, total_from_unit_qty
-        from core.scheduler import _cum_qty_max_from_settings
-
-        if platform != "itemmania":
-            return {"ok": False, "error": "自动上架目前仅支持 Itemmania"}
-        if not self.adapters.get(platform):
-            return {"ok": False, "error": f"无适配器: {platform}"}
-
-        targets = [str(s).strip() for s in (servers or []) if str(s).strip()]
-        if not targets:
-            return {"ok": False, "error": "请至少选择一个区服"}
-
-        settings = await self.db.get_settings()
-        rate_raw = settings.get(f"fx_rate_{platform}") or ""
-        try:
-            fx_rate = float(rate_raw) if rate_raw != "" else None
-        except (TypeError, ValueError):
-            fx_rate = None
-        cum_qty_max = _cum_qty_max_from_settings(settings)
-
-        await self.log(
-            platform,
-            f"算价：查 DD373 {label}"
-            + (f" · {targets[0]}" if len(targets) == 1 else f" ×{len(targets)}服"),
-            action="auto_list",
+        """复用自动挂单算价（DD373 缓存 + 韩网比价规则一致）."""
+        return await self.batch_hang_server_prices(
+            platform=platform,
+            label=label,
+            servers=servers,
+            quantity=quantity,
+            log_action="auto_list",
         )
-        dd373_dicts: list[dict[str, Any]] = []
-        dd373_jid = dd373_job_id_for_label(label)
-        if dd373_jid and self.adapters.get("dd373"):
-            dd373_job = await self.db.get_job(dd373_jid)
-            dd373_url = (dd373_job or {}).get("url") or ""
-            if not dd373_url:
-                dd373_url = DD373_JOB_URLS.get(dd373_jid, "")
-            if dd373_url:
-                dd373_dicts, _ = await self._fetch_dd373_cached(
-                    platform=platform,
-                    dd373_jid=dd373_jid,
-                    dd373_url=dd373_url,
-                    label=label,
-                    servers=targets,
-                )
-
-        prices: dict[str, dict[str, Any]] = {}
-        _lo, hi = split_quantity_range(quantity or "1억")
-        qty_hi = hi or quantity or "1억"
-        for srv in targets:
-            dd373_unit = (
-                pick_dd373_unit(
-                    dd373_dicts,
-                    label=label,
-                    server=srv,
-                    cum_qty_max=cum_qty_max,
-                )
-                if dd373_dicts
-                else None
-            )
-            target, how = ta2_target_unit(
-                dd373_unit=dd373_unit,
-                fx_rate=fx_rate,
-                platform=platform,
-                cum_qty_max=cum_qty_max,
-            )
-            if target is None:
-                prices[srv] = {
-                    "ok": False,
-                    "error": "无法计算建议价：请填汇率并确认区服有 DD373 行情",
-                    "how": how,
-                    "dd373_unit": dd373_unit,
-                }
-                continue
-            total = total_from_unit_qty(
-                int(target), qty_hi, label=label, platform=platform
-            )
-            prices[srv] = {
-                "ok": True,
-                "unit_price": int(target),
-                "total_price": int(total),
-                "how": how,
-                "dd373_unit": dd373_unit,
-            }
-            await self.log(
-                platform,
-                f"算价 {srv}: {int(target)}원（{how}）",
-                action="auto_list",
-            )
-
-        ok_n = sum(1 for v in prices.values() if v.get("ok"))
-        return {
-            "ok": ok_n > 0,
-            "prices": prices,
-            "fx_rate": fx_rate,
-            "market_count": 0,
-            "how": "",
-            "error": "" if ok_n else "全部区服算价失败",
-        }
 
     async def run_auto_list(
         self,
@@ -143,7 +51,7 @@ class AutoListMixin:
         description: str = "",
         dry_run: bool = True,
     ) -> dict[str, Any]:
-        """逐区服：缺单价则当前服现算现上，上一服完成后再算下一服.
+        """逐区服上架；算价一次批量完成（与挂单改价同源）.
 
         ``trade_unit``: 100=100만당，1000=1000만당（写入页面分割单位）.
         ``unit_price`` / ``unit_prices`` 一律为 원/1000만 口径.
@@ -166,8 +74,6 @@ class AutoListMixin:
 
         trade_unit = 100 if int(trade_unit or 1000) == 100 else 1000
 
-        # 以请求里的 dry_run 为准（前端已用「实盘上架」开关算好）；
-        # 不再用 settings.live_trade 二次拦截，避免已填表却不点「판매 등록」
         use_dry = bool(dry_run)
         price_map = dict(unit_prices or {})
         default_unit = int(unit_price or 0)
@@ -187,11 +93,82 @@ class AutoListMixin:
             platform,
             f"自动上架{'（Dry-run）' if use_dry else '（实盘）'}: "
             f"{label} ×{len(targets)}服 qty={quantity} · {trade_unit}만당"
-            f"（逐服算价）",
+            f"（挂单同源算价）",
             action="auto_list",
         )
 
         try:
+            need_price = [
+                srv
+                for srv in targets
+                if int(price_map.get(srv) or default_unit or 0) <= 0
+            ]
+            # 自动上架：复用同一浏览器会话，后台最小化，避免每区服闪窗
+            try:
+                from adapters.browser_util import hide_browser_window
+
+                await adapter.ensure_browser(
+                    headless=False, foreground=False, force=True
+                )
+                page = getattr(adapter, "_page", None)
+                if page is None:
+                    try:
+                        page = adapter.page
+                    except Exception:
+                        page = None
+                await hide_browser_window(page)
+            except Exception:
+                pass
+
+            if hasattr(adapter, "check_status") and hasattr(adapter, "login"):
+                try:
+                    st = await adapter.check_status(navigate=True)
+                    if not st.get("logged_in"):
+                        from db.credentials import get_cred
+
+                        cred = get_cred(platform) or {}
+                        await adapter.login(
+                            username=str(cred.get("username") or ""),
+                            password=str(cred.get("password") or ""),
+                        )
+                except Exception as exc:
+                    await self.log(
+                        platform,
+                        f"上架前登录检查失败: {exc}",
+                        action="auto_list",
+                        level="warn",
+                        success=False,
+                    )
+
+            adapter._auto_list_batch = True  # type: ignore[attr-defined]
+            adapter._auto_list_sell_open = False  # type: ignore[attr-defined]
+
+            if need_price and not self._auto_list_abort:
+                try:
+                    batch = await self._batch_auto_list_prices(
+                        platform=platform,
+                        label=label,
+                        servers=need_price,
+                        quantity=quantity,
+                    )
+                    for srv, row in (batch.get("prices") or {}).items():
+                        if row.get("ok") and int(row.get("unit_price") or 0) > 0:
+                            price_map[srv] = int(row["unit_price"])
+                            how_map[srv] = str(row.get("how") or "")
+                        else:
+                            how_map[srv] = str(
+                                row.get("how") or row.get("error") or ""
+                            )
+                except asyncio.CancelledError:
+                    aborted = True
+                    await self.log(
+                        platform,
+                        "算价: 已立即暂停",
+                        action="auto_list",
+                        level="warn",
+                        success=False,
+                    )
+
             for srv in targets:
                 if self._auto_list_abort or aborted:
                     aborted = True
@@ -200,48 +177,6 @@ class AutoListMixin:
 
                 unit = int(price_map.get(srv) or default_unit or 0)
                 how = how_map.get(srv) or ""
-                if unit <= 0:
-                    if self._auto_list_abort:
-                        aborted = True
-                        results.append(_paused_row(srv, dry_run=use_dry))
-                        idx = targets.index(srv)
-                        results.extend(
-                            _paused_row(rest, dry_run=use_dry)
-                            for rest in targets[idx + 1 :]
-                        )
-                        break
-                    try:
-                        batch = await self._batch_auto_list_prices(
-                            platform=platform,
-                            label=label,
-                            servers=[srv],
-                            quantity=quantity,
-                        )
-                    except asyncio.CancelledError:
-                        aborted = True
-                        results.append(_paused_row(srv, dry_run=use_dry))
-                        await self.log(
-                            platform,
-                            f"算价 {srv}: 已立即暂停",
-                            action="auto_list",
-                            level="warn",
-                            success=False,
-                        )
-                        idx = targets.index(srv)
-                        results.extend(
-                            _paused_row(rest, dry_run=use_dry)
-                            for rest in targets[idx + 1 :]
-                        )
-                        break
-                    row = (batch.get("prices") or {}).get(srv) or {}
-                    if row.get("ok") and int(row.get("unit_price") or 0) > 0:
-                        unit = int(row["unit_price"])
-                        how = str(row.get("how") or "")
-                        price_map[srv] = unit
-                        how_map[srv] = how
-                    else:
-                        how = str(row.get("how") or row.get("error") or "")
-                        how_map[srv] = how
 
                 if unit <= 0:
                     err = how or "算价失败"
@@ -327,7 +262,6 @@ class AutoListMixin:
                     success=bool(result.get("ok")),
                     level="info" if result.get("ok") else "error",
                 )
-                # 本服已结束；若已点暂停则立刻跳过后续区服
                 if self._auto_list_abort:
                     aborted = True
                     idx = targets.index(srv)
@@ -345,9 +279,13 @@ class AutoListMixin:
                 if rest not in done
             )
         finally:
+            try:
+                adapter._auto_list_batch = False  # type: ignore[attr-defined]
+                adapter._auto_list_sell_open = False  # type: ignore[attr-defined]
+            except Exception:
+                pass
             self._auto_list_active = False
             self._auto_list_task = None
-            # 保留 abort 语义到 summary；随后清掉
             if self._auto_list_abort:
                 aborted = True
             self._auto_list_abort = False
@@ -384,6 +322,23 @@ class AutoListMixin:
                 f"上架已暂停：成功 {ok_n} · 未做/跳过 {skip_n}",
                 action="auto_list",
                 level="warn",
+            )
+        else:
+            fail_n = len(results) - ok_n
+            fail_hint = ""
+            if fail_n:
+                fail_hint = " · " + "; ".join(
+                    f"{r.get('server')}:{r.get('error') or '失败'}"
+                    for r in results
+                    if not r.get("ok")
+                )[:400]
+            await self.log(
+                platform,
+                f"上架结束：尝试 {len(targets)} 服 · 成功 {ok_n} · 失败 {fail_n}"
+                + fail_hint,
+                action="auto_list",
+                success=ok_n > 0 and fail_n == 0,
+                level="info" if fail_n == 0 else "warn",
             )
         return summary
 
@@ -447,7 +402,6 @@ class AutoListMixin:
                 adapter._listing_abort = True  # type: ignore[attr-defined]
         except Exception:
             pass
-        # 必须先 cancel：若先 await 踢页面，会与 create_listing 抢 Playwright 卡死
         task = getattr(self, "_auto_list_task", None)
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()

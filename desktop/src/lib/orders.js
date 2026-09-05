@@ -30,3 +30,25 @@ export function stageLabel(o) {
   if (st === "판매등록") return "挂售中";
   return st || o?.status || "-";
 }
+
+export function orderServerText(o) {
+  return String(o?.server || o?.raw?.server || o?.title || "");
+}
+
+export function isCheonServer(o) {
+  const t = orderServerText(o);
+  return t.includes("천족") || t.includes("天族");
+}
+
+export function isMaServer(o) {
+  const t = orderServerText(o);
+  return t.includes("마족") || t.includes("魔族");
+}
+
+export function selectOrderIds(orders, pred) {
+  return (orders || [])
+    .filter(isParticipatingOrder)
+    .filter(pred)
+    .map(orderKey)
+    .filter(Boolean);
+}

@@ -22,8 +22,6 @@ from core.pricing import (
 
 LABEL_TO_DD373_JOB = {
     "塔2": "dd373-ta2",
-    "天堂经典": "dd373-lineage",
-    "sol": "dd373-sol",
 }
 
 # Hangul + optional Chinese paren gloss + optional trailing digits

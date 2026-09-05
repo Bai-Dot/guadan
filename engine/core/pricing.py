@@ -101,9 +101,7 @@ TA2_CUMULATIVE_QTY_THRESHOLD = 500_000_000  # 优先上限（默认 5亿）
 TA2_CUMULATIVE_QTY_MIN = 300_000_000  # 降档下限
 TA2_CUMULATIVE_QTY_STEP = 100_000_000  # 降档步长
 # UI 可选挂单计算上限（亿）
-TA2_CUM_QTY_MAX_YI_OPTIONS = (3, 5, 8, 10, 15, 18)
-# 累计上限 ≥ 该值（亿）时开启韩网第 n 低价选源（3=全区间比价）
-TA2_COMPARE_MIN_YI = 3
+TA2_CUM_QTY_MAX_YI_OPTIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
 # 假单过滤 + DD 过低判定：均按 100만당 口径（千万价 ÷10）；阈值可配置，0=不过滤
 # 韩网展示价 100만당 < 阈值视为假单；DD 反算 100만당 < 阈值则不采用 DD
 TA2_KR_MIN_UNIT_PRICE_100MAN = 400
@@ -187,11 +185,6 @@ def parse_ta2_cum_qty_max(raw: Any) -> int:
     if yi in TA2_CUM_QTY_MAX_YI_OPTIONS or 3 <= yi <= 50:
         return yi * 100_000_000
     return default
-
-
-def ta2_needs_kr_compare(cum_qty_max: int | None = None) -> bool:
-    """累计上限 ≥3亿 → 须与韩网第 n 比价选源（各区间均比价）."""
-    return _qty_yi_num(parse_ta2_cum_qty_max(cum_qty_max)) >= TA2_COMPARE_MIN_YI
 
 
 def ta2_cum_qty_band_for(max_threshold: int | None = None) -> str:
@@ -463,20 +456,71 @@ def parse_cn_quantity(text: str) -> int:
     return int(digits) if digits else 0
 
 
+def listing_stock(row: dict[str, Any] | None) -> int:
+    """DD373 库存份数（可买几份同规格）；默认 1.
+
+    来源：``raw.number`` / ``raw.stock``，或文案 ``库存：2``.
+    """
+    if not isinstance(row, dict):
+        return 1
+    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+    for key in ("number", "stock", "库存"):
+        v = raw.get(key) if isinstance(raw, dict) else None
+        if v is None and key in row:
+            v = row.get(key)
+        if v is None:
+            continue
+        try:
+            n = int(float(str(v).strip()))
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    blob = " ".join(
+        str(x)
+        for x in (
+            raw.get("full_text") if isinstance(raw, dict) else "",
+            raw.get("card_text") if isinstance(raw, dict) else "",
+            row.get("title"),
+            row.get("quantity"),
+        )
+        if x
+    )
+    m = re.search(r"库存\s*[:：]?\s*(\d+)", blob)
+    if m:
+        try:
+            n = int(m.group(1))
+            if n > 0:
+                return n
+        except ValueError:
+            pass
+    return 1
+
+
 def listing_quantity(row: dict[str, Any], *, platform: str = "") -> int:
-    """Best-effort quantity from a market row (KR hangul or DD373 万/亿)."""
+    """Best-effort quantity from a market row (KR hangul or DD373 万/亿).
+
+    DD373：单份数量 × 库存份数（如 10000万 × 库存2 = 2亿）.
+    """
     qty = str(row.get("quantity") or "").strip()
     title = str(row.get("title") or "").strip()
     raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
     extra = str(raw.get("full_text") or raw.get("card_text") or "")
     if (platform or "").lower() == "dd373":
         # Prefer title/qty (含 10000万=1亿)；full_text 易混入单价换算
+        base = 0
         for src in (title, qty):
             if src and re.search(r"[万亿]", src):
                 v = parse_cn_quantity(src)
                 if v > 0:
-                    return v
-        return parse_cn_quantity(" ".join(x for x in (qty, title, extra) if x))
+                    base = v
+                    break
+        if base <= 0:
+            base = parse_cn_quantity(" ".join(x for x in (qty, title, extra) if x))
+        if base <= 0:
+            return 0
+        stock = listing_stock(row)
+        return base * max(1, stock)
     blob = " ".join(x for x in (qty, title, extra) if x)
     return parse_quantity(blob or qty or title)
 
@@ -849,6 +893,48 @@ def mania_write_unit_price(cheonman_unit: int, *, page_trade_abs: int) -> int:
     return max(1, int(round(u * (pa / 10_000_000))))
 
 
+def is_fixed_qty_order(order: dict[str, Any] | None) -> bool:
+    """「수량 : N」且无区间 → 固定数量总价单（如 [수량 : 5억] 50,000원）.
+
+    标题含 ``~1억~5억~`` 或 bracket ``[1억~5억]`` 时仍是分单单价。
+    交易中列表可能临时显示 ``[수량 : 5억]``（买家买了 5 亿），不能据此判总价单。
+    """
+    if not order:
+        return False
+    raw = order.get("raw") if isinstance(order.get("raw"), dict) else {}
+    blob = " ".join(
+        str(x)
+        for x in (
+            order.get("quantity"),
+            order.get("title"),
+            raw.get("quantity"),
+            raw.get("card_text"),
+            raw.get("title"),
+        )
+        if x
+    )
+    if not re.search(r"수량\s*[:：]", blob):
+        return False
+
+    title = str(order.get("title") or raw.get("title") or "")
+    if extract_title_qty_interval(title):
+        return False
+
+    qty = str(order.get("quantity") or raw.get("quantity") or "").strip()
+    if qty_has_range(qty):
+        return False
+
+    for m in re.finditer(r"\[([^\]]+)\]", blob):
+        inner = m.group(1)
+        if re.search(r"[~～]", inner) and not re.search(r"수량\s*[:：]", inner):
+            return False
+
+    if re.search(r"100\s*만\s*당|1,?000\s*만\s*당|천만\s*당", blob):
+        return False
+
+    return True
+
+
 def is_unit_price_order(order: dict[str, Any] | None) -> bool:
     """Itemmania：有区间/100만당 → 改单价；无区间 → 改总价.
 
@@ -876,7 +962,7 @@ def is_unit_price_order(order: dict[str, Any] | None) -> bool:
         if x
     )
     # 「수량 : N」固定数量 → 总价（勿被整卡/邻近 만당 或误标 price_mode 带偏）
-    if re.search(r"수량\s*[:：]", f"{qty_only} {blob}"):
+    if is_fixed_qty_order(order):
         return False
     # 强信号：100만당·천만당(1000만당) 单价展示
     if re.search(r"100\s*만\s*당|1,?000\s*만\s*당|천만\s*당", blob):
@@ -928,6 +1014,22 @@ def hang_display_to_cheonman(
     return p
 
 
+def _mania_list_unit_unreliable(order: dict[str, Any], u: int, blob: str) -> bool:
+    """区间单列表价无 ``만당`` 且数字过大 → 多为交易中成交额，不能当单价."""
+    if u <= 0:
+        return True
+    title = str(order.get("title") or "")
+    raw = order.get("raw") if isinstance(order.get("raw"), dict) else {}
+    if not extract_title_qty_interval(title) and not is_unit_price_order(order):
+        return False
+    if re.search(r"100\s*만\s*당|1,?000\s*만\s*당|천만\s*당", blob):
+        return False
+    st = str(order.get("status") or raw.get("status") or "")
+    if u >= 15000 or ("거래" in st and "중" in st.replace(" ", "")):
+        return True
+    return False
+
+
 def hang_unit_from_order(
     order: dict[str, Any] | None,
     *,
@@ -952,28 +1054,36 @@ def hang_unit_from_order(
         return None
     if total <= 0:
         return None
-    # Itemmania 区间单：列表数字按당位折到千万口径
-    if (platform or "").lower() == "itemmania" and is_unit_price_order(order):
+    raw = order.get("raw") if isinstance(order.get("raw"), dict) else {}
+    title = str(order.get("title") or raw.get("title") or "")
+    title_iv = extract_title_qty_interval(title)
+    blob = " ".join(
+        str(x)
+        for x in (
+            order.get("quantity"),
+            title,
+            raw.get("card_text"),
+            raw.get("unit_scale"),
+        )
+        if x
+    )
+    # Itemmania 区间单：只读「N만당」单价；禁止用 total÷数量（交易中列表会显示成交额）
+    if (platform or "").lower() == "itemmania" and (
+        is_unit_price_order(order) or title_iv
+    ):
         try:
             u = int(float(order.get("unit_price") or 0))
         except (TypeError, ValueError):
             u = 0
         if u <= 0:
             u = total
-        raw = order.get("raw") if isinstance(order.get("raw"), dict) else {}
-        blob = " ".join(
-            str(x)
-            for x in (
-                order.get("quantity"),
-                order.get("title"),
-                raw.get("card_text"),
-                raw.get("unit_scale"),
-            )
-            if x
-        )
+        if _mania_list_unit_unreliable(order, u, blob):
+            return None
         return to_mania_cheonman_unit(
             u, from_abs=mania_effective_trade_abs(u, blob)
         )
+    if (platform or "").lower() == "itemmania" and title_iv:
+        return None
     qty = parse_quantity(str(order.get("quantity") or ""))
     if qty <= 1:
         return total
@@ -1053,9 +1163,7 @@ def decide_price(
 ) -> PricingDecision:
     """
     非塔2：跟第二价 P2；``require_above_dd373`` 时行情首价须 > DD373。
-    塔2：默认 DD373 反算；``require_above_dd373`` 表示开启比价选源
-    （韩币：DD换算100만당<阈值 → 跟韩网第 n −10；否则 DD>第n用DD、
-    DD=第n挂第n不减10、DD<第n则第n−10；假单 100만당<阈值 先滤）。
+    塔2：DD373 反算后与韩网第 n 比价选源。
 
     hang_mode: 按挂单改价，不要求市场里出现「我的名字」。
     my_price_override: 挂单折算单价，用于「已是目标价」判断。
@@ -1107,47 +1215,45 @@ def decide_price(
         competitors = empty
         p2 = None
         # 比价选源：韩币直接比 — DD>第n用DD；DD=第n挂第n不减10；DD<第n用第n−10
-        if require_above_dd373:
-            if kr_rank is None:
-                return PricingDecision(
-                    action="skip",
-                    target=target,
-                    p2=None,
-                    my_price=my_price,
-                    reason="请填写「比价第几」后再与韩网比价",
-                    filtered_count=0,
-                    listings=empty,
-                )
-            p_ref, competitors = ta2_kr_ref_unit(
-                listings,
-                filter_sellers=filter_sellers,
-                my_name=my_name,
-                exclude_titles=exclude_titles,
-                platform=platform,
-                rank=kr_rank,
-                min_unit_100man=floor_100,
+        if kr_rank is None:
+            return PricingDecision(
+                action="skip",
+                target=target,
+                p2=None,
+                my_price=my_price,
+                reason="请填写「比价第几」后再与韩网比价",
+                filtered_count=0,
+                listings=empty,
             )
-            if p_ref is None:
-                return PricingDecision(
-                    action="skip",
-                    target=target,
-                    p2=None,
-                    my_price=my_price,
-                    reason=(
-                        f"累计上限≥{TA2_COMPARE_MIN_YI}亿需韩站比价，"
-                        "当前无有效行情"
-                    ),
-                    filtered_count=len(competitors),
-                    listings=competitors,
-                )
-            target, how = ta2_pick_vs_kr(
-                dd373_target=int(target),
-                kr_ref=p_ref,
-                platform=platform,
-                how_dd373=how,
-                min_unit_100man=floor_100,
-                rank=kr_rank,
+        p_ref, competitors = ta2_kr_ref_unit(
+            listings,
+            filter_sellers=filter_sellers,
+            my_name=my_name,
+            exclude_titles=exclude_titles,
+            platform=platform,
+            rank=kr_rank,
+            min_unit_100man=floor_100,
+        )
+        if p_ref is None:
+            return PricingDecision(
+                action="skip",
+                target=target,
+                p2=None,
+                my_price=my_price,
+                reason=(
+                    "塔2须韩站比价，当前无有效行情"
+                ),
+                filtered_count=len(competitors),
+                listings=competitors,
             )
+        target, how = ta2_pick_vs_kr(
+            dd373_target=int(target),
+            kr_ref=p_ref,
+            platform=platform,
+            how_dd373=how,
+            min_unit_100man=floor_100,
+            rank=kr_rank,
+        )
     else:
         competitors = filter_listings(
             listings,

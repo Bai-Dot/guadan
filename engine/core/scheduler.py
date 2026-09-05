@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from typing import Any, Awaitable, Callable
 
 from adapters.base import PlatformAdapter
@@ -21,7 +20,6 @@ from core.pricing import (
     parse_ta2_kr_min_unit_100man,
     ta2_cum_qty_band_for,
     ta2_kr_ref_unit,
-    ta2_needs_kr_compare,
     ta2_pick_vs_kr,
     ta2_target_unit,
 )
@@ -31,11 +29,6 @@ from core.scheduler_hang import HangMixin
 from db.database import Database
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
-
-# DD373：挂单逐条改价时勿每条都重新请求；同服短时复用 + 全局最短间隔
-DD373_CACHE_TTL_SEC = 90.0
-DD373_MIN_FETCH_INTERVAL_SEC = 10.0
-
 
 def _cum_qty_max_from_settings(settings: dict[str, Any] | None) -> int:
     return parse_ta2_cum_qty_max((settings or {}).get("ta2_cum_qty_max"))
@@ -94,8 +87,6 @@ class Scheduler(HangMixin, AutoListMixin):
             "itemmania": asyncio.Lock(),
             "dd373": asyncio.Lock(),
         }
-        self._dd373_cache: dict[str, dict[str, Any]] = {}
-        self._dd373_last_fetch_at = 0.0
         # 自动上架：可跨请求暂停（pause 不占 adapter 锁）
         self._auto_list_active = False
         self._auto_list_abort = False
@@ -136,23 +127,6 @@ class Scheduler(HangMixin, AutoListMixin):
         )
         await self.emit("log", entry)
 
-    def _dd373_cache_key(
-        self, dd373_jid: str, label: str, servers: list[str] | None
-    ) -> str:
-        from core.compare import normalize_server_key
-        from core.market_align import is_world_exchange_server
-
-        parts: list[str] = []
-        for s in servers or []:
-            s = str(s or "").strip()
-            if not s:
-                continue
-            if is_world_exchange_server(s):
-                parts.append(f"world:{s}")
-            else:
-                parts.append(normalize_server_key(s) or s)
-        return f"{dd373_jid}|{label}|{','.join(sorted(set(parts)))}"
-
     async def _fetch_dd373_cached(
         self,
         *,
@@ -162,34 +136,11 @@ class Scheduler(HangMixin, AutoListMixin):
         label: str,
         servers: list[str] | None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-        """Fetch DD373 with TTL cache + min interval (挂单逐条时避免狂刷)."""
+        """Fetch DD373：每次重新拉，无缓存/限速。"""
         adapter = self.adapters.get("dd373")
         if not adapter:
             return [], None
-        key = self._dd373_cache_key(dd373_jid, label, servers)
         async with self._dd373_lock:
-            now = time.monotonic()
-            hit = self._dd373_cache.get(key)
-            if hit and now - float(hit.get("at") or 0) < DD373_CACHE_TTL_SEC:
-                rows = list(hit.get("listings") or [])
-                await self.log(
-                    platform,
-                    f"DD373缓存命中（{int(DD373_CACHE_TTL_SEC)}s内）· "
-                    f"{label} · {len(rows)}条 · key={key.split('|')[-1] or '-'}",
-                    action="compare",
-                )
-                return rows, hit.get("select")
-
-            gap = DD373_MIN_FETCH_INTERVAL_SEC - (now - self._dd373_last_fetch_at)
-            if gap > 0 and self._dd373_last_fetch_at > 0:
-                await self.log(
-                    platform,
-                    f"DD373限速等待 {gap:.1f}s（最短间隔 "
-                    f"{int(DD373_MIN_FETCH_INTERVAL_SEC)}s）",
-                    action="compare",
-                )
-                await asyncio.sleep(gap)
-
             listings = await adapter.fetch_market(
                 dd373_url,
                 label=label or "",
@@ -197,21 +148,6 @@ class Scheduler(HangMixin, AutoListMixin):
             )
             rows = [x.to_dict() for x in listings]
             sel = getattr(adapter, "_last_server_select", None)
-            self._dd373_last_fetch_at = time.monotonic()
-            self._dd373_cache[key] = {
-                "at": self._dd373_last_fetch_at,
-                "listings": rows,
-                "select": sel,
-            }
-            # 清理过期缓存，避免无限增长
-            cutoff = self._dd373_last_fetch_at - DD373_CACHE_TTL_SEC * 2
-            stale = [
-                k
-                for k, v in self._dd373_cache.items()
-                if float(v.get("at") or 0) < cutoff
-            ]
-            for k in stale:
-                self._dd373_cache.pop(k, None)
             return rows, sel if isinstance(sel, dict) else None
 
     async def start_job(self, job_id: str) -> None:
@@ -317,7 +253,7 @@ class Scheduler(HangMixin, AutoListMixin):
                 )
                 await asyncio.sleep(wait)
             else:
-                await asyncio.sleep(0)
+                await asyncio.sleep(5)
 
     async def _tick(
         self,
@@ -406,15 +342,7 @@ class Scheduler(HangMixin, AutoListMixin):
             )
 
         # 塔2：各区间均拉韩站比价选源（DD373/韩网第n−10）
-        needs_kr_compare = (label or "") == "塔2" and ta2_needs_kr_compare(
-            cum_qty_max
-        )
-        ta2_hang_dd373_only = (
-            bool(hang_orders)
-            and (label or "") == "塔2"
-            and platform in ("itembay", "itemmania")
-            and not needs_kr_compare
-        )
+        is_ta2 = (label or "") == "塔2"
         listing_dicts: list[dict[str, Any]] = []
         if platform == "dd373":
             listings = await adapter.fetch_market(
@@ -431,14 +359,6 @@ class Scheduler(HangMixin, AutoListMixin):
                     level="info" if sel.get("ok") else "warn",
                     action="align",
                 )
-        elif ta2_hang_dd373_only:
-            await self.log(
-                platform,
-                f"塔2挂单改价：跳过韩站行情，直接查 DD373"
-                f"（上限 {ta2_cum_qty_band_for(cum_qty_max)}，不比价；"
-                f"区服 {', '.join(hang_servers) if hang_servers else '-'}）",
-                action="align",
-            )
         else:
             try:
                 listings = await adapter.fetch_market(
@@ -458,7 +378,7 @@ class Scheduler(HangMixin, AutoListMixin):
                     action="align",
                 )
             before = len(listing_dicts)
-            skip_first = (label or "") != "塔2"
+            skip_first = False
             listing_dicts = align_market_to_orders(
                 listing_dicts,
                 my_orders,
@@ -471,10 +391,8 @@ class Scheduler(HangMixin, AutoListMixin):
                     f"DD373累计>{ta2_cum_qty_band_for(cum_qty_max)}改价"
                     + (
                         "·比价选DD373/韩网第" + str(kr_compare_rank)
-                        if needs_kr_compare and kr_compare_rank
-                        else (
-                            "·比价未填第几" if needs_kr_compare else ""
-                        )
+                        if kr_compare_rank
+                        else "·比价未填第几"
                     )
                 )
             else:
@@ -593,12 +511,15 @@ class Scheduler(HangMixin, AutoListMixin):
                                 cum_qty_max=cum_qty_max,
                             )
                             if fx_rate is None or preview is None:
+                                plat_name = (
+                                    "Mania" if platform == "itemmania" else "Bay"
+                                )
                                 await self.log(
                                     platform,
                                     f"塔2无法改价：DD373={dd373_unit} 但"
-                                    f" {('Mania' if platform == 'itemmania' else 'Bay')}"
+                                    f" {plat_name}"
                                     f" 汇率未填（当前={fx_rate}）→ 目标价为空。"
-                                    f"请到「市场行情」填写汇率后再改价"
+                                    f"请到挂单页填写 {plat_name} 汇率后再改价"
                                     f"{world_note}",
                                     level="error",
                                     action="compare",
@@ -633,9 +554,8 @@ class Scheduler(HangMixin, AutoListMixin):
             fx_rate=None if monitor_only else fx_rate,
             label=label,
             platform=platform,
-            # 塔2：各区间比价选 DD373/韩网第n；其它游戏一律比价
-            require_above_dd373=(not monitor_only)
-            and ((label or "") != "塔2" or needs_kr_compare),
+            # 塔2 / 其它游戏：均须比价（塔2=DD373↔韩网第n）
+            require_above_dd373=not monitor_only,
             hang_mode=bool(hang_orders),
             my_price_override=(
                 hang_unit_from_order(
@@ -682,8 +602,7 @@ class Scheduler(HangMixin, AutoListMixin):
         await self.log(
             platform,
             f"{job.get('label') or job_id} 市场刷新: "
-            f"{len(dd373_dicts) if ta2_hang_dd373_only else len(listing_dicts)}条"
-            f"{'（DD373）' if ta2_hang_dd373_only else ''} | {decision.reason}",
+            f"{len(listing_dicts)}条 | {decision.reason}",
             action="refresh",
         )
 
@@ -861,74 +780,27 @@ class Scheduler(HangMixin, AutoListMixin):
                         and not monitor_only
                     ):
                         srv = str(od.get("server") or "").strip()
-                        dd_u = pick_dd373_unit(
-                            dd373_dicts,
+                        t2, pick_note = self._hang_unit_target_for_server(
+                            platform=platform,
                             label=label,
                             server=srv,
-                            servers=None if srv else (hang_servers or None),
-                            cum_qty_max=cum_qty_max,
-                        )
-                        t2, how2 = ta2_target_unit(
-                            dd373_unit=dd_u,
+                            job=job,
+                            dd373_dicts=dd373_dicts,
+                            listing_dicts=listing_dicts,
                             fx_rate=fx_rate,
-                            platform=platform,
                             cum_qty_max=cum_qty_max,
+                            kr_min_unit=kr_min_unit,
+                            kr_compare_rank=kr_compare_rank,
+                            my_name=my_name,
                         )
-                        pick_note = how2
                         if t2:
                             tgt = int(t2)
-                            if needs_kr_compare:
-                                if not kr_compare_rank:
-                                    await self.log(
-                                        platform,
-                                        f"挂单 {oid or '-'} 跳过比价："
-                                        "请填写「比价第几」",
-                                        level="warn",
-                                        action="compare",
-                                    )
-                                    pick_note = (how2 or "") + "·未填比价第几"
-                                else:
-                                    p_ref, _ = ta2_kr_ref_unit(
-                                        listing_dicts,
-                                        filter_sellers=job.get("filter_sellers")
-                                        or "",
-                                        my_name=my_name,
-                                        exclude_titles=job.get("exclude_titles")
-                                        or "",
-                                        platform=platform,
-                                        rank=kr_compare_rank,
-                                        min_unit_100man=kr_min_unit,
-                                    )
-                                    if p_ref is not None:
-                                        tgt, pick_note = ta2_pick_vs_kr(
-                                            dd373_target=int(t2),
-                                            kr_ref=p_ref,
-                                            platform=platform,
-                                            how_dd373=how2,
-                                            min_unit_100man=kr_min_unit,
-                                            rank=kr_compare_rank,
-                                        )
-                                        await self.log(
-                                            platform,
-                                            f"挂单 {oid or '-'} 选源: "
-                                            f"DD373反算={int(t2)} "
-                                            f"韩网第{kr_compare_rank}={int(p_ref)} → {tgt} "
-                                            f"（{pick_note}）",
-                                            action="compare",
-                                        )
-                                    else:
-                                        await self.log(
-                                            platform,
-                                            f"挂单 {oid or '-'} 无韩网第{kr_compare_rank}价，"
-                                            f"沿用 DD373 反算 {tgt}",
-                                            level="warn",
-                                            action="compare",
-                                        )
-                    # Mania：写入前再强制个位进十（防 587 被写成 580）
-                    if platform == "itemmania" and tgt > 0:
-                        from core.pricing import mania_round_price
-
-                        tgt = mania_round_price(tgt)
+                            if is_ta2:
+                                await self.log(
+                                    platform,
+                                    f"挂单 {oid or '-'} 选源 → {tgt} （{pick_note}）",
+                                    action="compare",
+                                )
                     if cur_unit and tgt and int(cur_unit) == tgt:
                         qty_forced = bool(
                             isinstance(od.get("raw"), dict)
@@ -1016,6 +888,26 @@ class Scheduler(HangMixin, AutoListMixin):
                                     msg = f"수정成功: 单价 {tgt}원 已写入"
                                     if wp is not None:
                                         msg += f"（表单={wp}）"
+                                    pa = r2.get("page_trade_abs")
+                                    try:
+                                        pa_i = int(pa) if pa is not None else 0
+                                    except (TypeError, ValueError):
+                                        pa_i = 0
+                                    if pa_i >= 10_000_000:
+                                        msg += " ·1000만당"
+                                    elif pa_i >= 1_000_000:
+                                        msg += " ·100만당"
+                                    # 千万目标却写成三位数 → 多半당位误判，标警告
+                                    try:
+                                        wp_i = int(wp) if wp is not None else 0
+                                    except (TypeError, ValueError):
+                                        wp_i = 0
+                                    if (
+                                        tgt >= 1000
+                                        and 100 <= wp_i <= 999
+                                        and pa_i < 10_000_000
+                                    ):
+                                        msg += " ⚠疑似당位÷10"
                                 else:
                                     msg = f"수정成功: 总价写入（目标单价 {tgt}원"
                                     if qty_txt:

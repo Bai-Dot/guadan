@@ -15,15 +15,11 @@ from db.database import profile_dir
 # Map DD373 game slug → UI label
 DD373_URL_LABELS: dict[str, str] = {
     "s-r0f5te": "塔2",
-    "s-q0kacj": "天堂经典",
-    "s-a9bc2a": "sol",  # SOL:enchant 钻石
 }
 
 # Job id → 默认监控页（DB 无 URL 时回退）
 DD373_JOB_URLS: dict[str, str] = {
     "dd373-ta2": "https://www.dd373.com/s-r0f5te.html",
-    "dd373-lineage": "https://www.dd373.com/s-q0kacj.html",
-    "dd373-sol": "https://www.dd373.com/s-a9bc2a-c-rf5hgr.html",
 }
 
 

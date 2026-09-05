@@ -145,6 +145,8 @@ class EditQtyMixin:
                 """({ multiple, unitTrade }) => {
                   const unitMap = { '만': 10000, '억': 100000000, '조': 1000000000000 };
                   const wantAbs = multiple * (unitMap[unitTrade] || 10000);
+                  const factor = unitMap[unitTrade] || 10000;
+                  const perUnit = Math.max(1, Math.round(wantAbs / factor));
                   for (const id of [
                     'gamemoney_unit', 'gamemoney_unit1', 'gamemoney_unit2'
                   ]) {
@@ -154,26 +156,69 @@ class EditQtyMixin:
                   try {
                     if (typeof setUnit === 'function') setUnit(unitTrade, 'division');
                   } catch (e) {}
-                  const factor = unitMap[unitTrade] || 10000;
-                  const perUnit = Math.max(1, Math.round(wantAbs / factor));
                   if (typeof qtyStreamSetValue === 'function') {
                     try { qtyStreamSetValue(String(perUnit), 'div_unit'); } catch (e) {}
                   }
                   const hid = document.getElementById('user_division_unit');
                   const tmp = document.getElementById('user_division_unit_tmp');
-                  if (hid) hid.value = String(perUnit);
+                  if (hid) {
+                    hid.value = String(perUnit);
+                    if (hid.dataset) hid.dataset.value = String(wantAbs);
+                  }
                   if (tmp) {
-                    tmp.value = String(perUnit);
+                    // 页面常显示「1000만」；dataset 必须保留绝对值
+                    tmp.value = String(perUnit) + (unitTrade === '1' ? '' : unitTrade);
                     if (tmp.dataset) tmp.dataset.value = String(wantAbs);
                   }
-                  const got = Number(tmp && tmp.dataset && tmp.dataset.value)
-                    || ((parseInt(String((hid && hid.value) || '').replace(/[^0-9]/g, ''), 10) || 0) * factor);
-                  return got === wantAbs || got === perUnit * factor;
+                  const dig = (v) =>
+                    parseInt(String(v || '').replace(/[^0-9]/g, ''), 10) || 0;
+                  const gotAbs = Number(tmp && tmp.dataset && tmp.dataset.value)
+                    || (dig(hid && hid.value) * factor)
+                    || (dig(tmp && tmp.value) * factor);
+                  const gotPer = dig(hid && hid.value) || dig(tmp && tmp.value);
+                  return gotAbs === wantAbs
+                    || gotAbs === perUnit * factor
+                    || gotPer === perUnit;
                 }""",
                 {"multiple": int(multiple), "unitTrade": unit_trade},
             )
-            await asyncio.sleep(0.25)
-            return bool(ok)
+            await asyncio.sleep(0.35)
+            # setUnit / qtyStream 可能异步冲掉，再读一次；显示 1000 即视为成功
+            check = await self.page.evaluate(
+                """({ multiple, unitTrade }) => {
+                  const unitMap = { '만': 10000, '억': 100000000, '조': 1000000000000 };
+                  const wantAbs = multiple * (unitMap[unitTrade] || 10000);
+                  const factor = unitMap[unitTrade] || 10000;
+                  const perUnit = Math.max(1, Math.round(wantAbs / factor));
+                  const dig = (v) =>
+                    parseInt(String(v || '').replace(/[^0-9]/g, ''), 10) || 0;
+                  const hid = document.getElementById('user_division_unit');
+                  const tmp = document.getElementById('user_division_unit_tmp');
+                  // 若被冲掉则强写一次
+                  if ((dig(hid && hid.value) || dig(tmp && tmp.value)) !== perUnit) {
+                    if (typeof qtyStreamSetValue === 'function') {
+                      try { qtyStreamSetValue(String(perUnit), 'div_unit'); } catch (e) {}
+                    }
+                    if (hid) {
+                      hid.value = String(perUnit);
+                      if (hid.dataset) hid.dataset.value = String(wantAbs);
+                    }
+                    if (tmp) {
+                      tmp.value = String(perUnit) + (unitTrade === '1' ? '' : unitTrade);
+                      if (tmp.dataset) tmp.dataset.value = String(wantAbs);
+                    }
+                  }
+                  const gotAbs = Number(tmp && tmp.dataset && tmp.dataset.value)
+                    || (dig(hid && hid.value) * factor)
+                    || (dig(tmp && tmp.value) * factor);
+                  const gotPer = dig(hid && hid.value) || dig(tmp && tmp.value);
+                  return gotAbs === wantAbs
+                    || gotAbs === perUnit * factor
+                    || gotPer === perUnit;
+                }""",
+                {"multiple": int(multiple), "unitTrade": unit_trade},
+            )
+            return bool(ok) or bool(check)
         except Exception:
             return False
 
@@ -333,7 +378,54 @@ class EditQtyMixin:
                 return True
             await self._restore_edit_qty(snap)
             await asyncio.sleep(0.25)
+        if await self._edit_qty_ok():
+            return True
+        # 快照恢复仍失败（常见于 1억~10억：切 만 后站点清空）→ 按绝对值强制回填
+        if await self._force_fill_qty_from_snap(snap):
+            await asyncio.sleep(0.2)
+            if await self._edit_qty_ok():
+                return True
         return await self._edit_qty_ok()
+
+    async def _force_fill_qty_from_snap(
+        self, snap: dict[str, Any] | None
+    ) -> bool:
+        """用快照绝对值经 ``_fill_split_quantity`` 强写 min/max（防大区间被清空）."""
+        if not isinstance(snap, dict):
+            return False
+        try:
+            min_abs = int(snap.get("min_abs") or 0)
+            max_abs = int(snap.get("max_abs") or 0)
+        except (TypeError, ValueError):
+            return False
+        if min_abs <= 0 or max_abs <= 0:
+            return False
+        if max_abs < min_abs:
+            max_abs = min_abs
+
+        def _tok(abs_v: int) -> str:
+            if abs_v % 100_000_000 == 0:
+                return f"{abs_v // 100_000_000}억"
+            if abs_v % 10_000 == 0:
+                return f"{abs_v // 10_000}만"
+            return str(abs_v)
+
+        try:
+            ok = await self._fill_split_quantity(_tok(min_abs), _tok(max_abs))
+            if ok and isinstance(snap, dict):
+                # 保留原 분할단위（100/1000만당），避免填数量时冲掉
+                div_abs = int(snap.get("div_abs") or 0)
+                if div_abs >= 10_000_000:
+                    await self._ensure_split_division_unit(
+                        10_000_000, snap, restore=True
+                    )
+                elif div_abs >= 1_000_000:
+                    await self._ensure_split_division_unit(
+                        1_000_000, snap, restore=True
+                    )
+            return bool(ok)
+        except Exception:
+            return False
 
     async def _verify_order_still_exists(self, order_id: str) -> bool:
         """改价离开编辑页后，确认挂单未被站点删掉."""
@@ -473,22 +565,28 @@ class EditQtyMixin:
         """
         from core.pricing import (
             extract_title_qty_interval,
+            is_fixed_qty_order,
             qty_has_range,
             resolve_qty_from_title,
         )
 
         order_title = str(data.get("title") or "")
+        raw = data.get("raw") if isinstance(data.get("raw"), dict) else {}
+        card_text = str(raw.get("card_text") or "")
+        is_fixed = is_fixed_qty_order(data)
+
         title_iv = extract_title_qty_interval(order_title)
         page_title_iv = extract_title_qty_interval(await self._read_user_title())
-        if page_title_iv:
+        if page_title_iv and not is_fixed:
             title_iv = page_title_iv
 
         qty_text = resolve_qty_from_title(
             str(data.get("quantity") or "").strip(),
             order_title,
+            card_text=card_text,
+            use_title_range=not is_fixed,
         )
         # 前端手动数量优先（已同步到 data.quantity / title）
-        raw = data.get("raw") if isinstance(data.get("raw"), dict) else {}
         qty_ov = str((raw or {}).get("qty_override") or "").strip()
         if qty_ov:
             qty_text = qty_ov
@@ -506,13 +604,13 @@ class EditQtyMixin:
                 qty_text = page_qty
 
         qty_text, qty_snap = await self._align_edit_qty_to_title(
-            title_iv,
+            "" if is_fixed else title_iv,
             qty_text,
             qty_snap,
             page_incomplete=page_incomplete,
             page_qty=page_qty,
         )
-        if title_iv and qty_has_range(title_iv):
+        if not is_fixed and title_iv and qty_has_range(title_iv):
             qty_text = title_iv
         return qty_text, qty_snap
 
@@ -799,9 +897,10 @@ class EditQtyMixin:
                     const useF = f || factor;
                     if (abs <= 0 || useF <= 0) return;
                     const perUnit = Math.max(1, Math.round(abs / useF));
+                    // qtyStream 对大数字（如 100000만=10억）常截断/清空；
+                    // 必须同时写回 dataset.value，否则提交校验读不到绝对值。
                     if (typeof qtyStreamSetValue === 'function') {
-                      qtyStreamSetValue(String(perUnit), type);
-                      return;
+                      try { qtyStreamSetValue(String(perUnit), type); } catch (e) {}
                     }
                     const map = {
                       min: ['user_quantity_min', 'user_quantity_min_tmp'],
@@ -809,10 +908,20 @@ class EditQtyMixin:
                       div_unit: ['user_division_unit', 'user_division_unit_tmp'],
                       general: ['user_quantity', 'user_quantity_tmp'],
                     };
+                    const uLabel =
+                      document.getElementById('gamemoney_unit1')?.value
+                      || document.getElementById('gamemoney_unit')?.value
+                      || wantUnit
+                      || '';
                     for (const id of (map[type] || [])) {
                       const el = document.getElementById(id);
                       if (!el) continue;
-                      el.value = String(perUnit);
+                      const isTmp = /_tmp$/.test(id);
+                      if (isTmp && uLabel && uLabel !== '1') {
+                        el.value = String(perUnit) + uLabel;
+                      } else {
+                        el.value = String(perUnit);
+                      }
                       if (el.dataset) el.dataset.value = String(abs);
                     }
                   };

@@ -11,9 +11,9 @@ from core.pricing import mania_round_price
 class CreateListingMixin:
     _LIST_GAME: dict[str, dict[str, Any]] = {
         "塔2": {"game": "5799", "keyword": "아이온2"},
-        "天堂经典": {"game": "5913", "keyword": "리니지클래식"},
-        "sol": {"game": "5885", "keyword": "SOL"},
     }
+    # Exact label only — broad r"상품등록" matches hidden myroom links like「상품등록 알리미」.
+    _SELL_REGISTER_LABEL = re.compile(r"^상품등록$")
 
     def _raise_if_listing_aborted(self) -> None:
         if getattr(self, "_listing_abort", False):
@@ -196,8 +196,10 @@ class CreateListingMixin:
         self.page.on("dialog", _accept)
 
         try:
-            # 1) ?만（千万口径 game 만당?
+            # 1) 打开上架页（批量上架时只打开一次，避免每区服闪窗）
             sell_url = f"https://www.itemmania.com/sell/?game={game_code}"
+            batch = bool(getattr(self, "_auto_list_batch", False))
+            sell_open = bool(getattr(self, "_auto_list_sell_open", False))
 
             async def _open_sell() -> str:
                 await self.page.goto(
@@ -206,12 +208,37 @@ class CreateListingMixin:
                 await self._sleep_unless_aborted(1.2)
                 return self.page.url or ""
 
-            cur = await _open_sell()
-            step(f"打开 {sell_url}")
+            cur = self.page.url or ""
+            # 仅在真正的填表页复用；成功页 index_view 必须重新打开/点「추가 등록」
+            on_form = bool(
+                await self.page.evaluate(
+                    """() => {
+                      const url = location.href || '';
+                      if (/index_view\\.html/i.test(url)) return false;
+                      return !!(
+                        document.getElementById('frmSell')
+                        || document.getElementById('searchRegGameServer')
+                        || document.getElementById('user_division_price')
+                        || document.getElementById('ok_btn')
+                      );
+                    }"""
+                )
+            ) if (batch and sell_open and "/sell/" in cur) else False
+            if batch and sell_open and on_form:
+                step("复用上架页（同批次）")
+            else:
+                cur = await _open_sell()
+                step(f"打开 {sell_url}")
+                if batch:
+                    self._auto_list_sell_open = True  # type: ignore[attr-defined]
 
             # 填写分割单位失败（
             if "login" in cur or "p_login" in cur:
                 step("上架页要求登录，尝试自动登录…")
+                if batch:
+                    result["error"] = "未登录 Itemmania，请先点「登录 Itemmania」"
+                    step(result["error"])
+                    return result
                 from db.credentials import get_cred
 
                 cred = get_cred("itemmania") or {}
@@ -238,27 +265,34 @@ class CreateListingMixin:
                         return result
                     step("仍在登录 URL，但检测到上架表单，继续")
 
-            # 1) 打开上架页；必要时点 상품등록
+            # 1) 确保在上架页（直接跳转，避免误点侧边栏「상품등록 알리미」等隐藏链接）
             if "/sell/?" not in cur and not cur.rstrip("/").endswith("/sell"):
                 if "/sell/list" in cur or "/portal" in cur or "itemmania.com" in cur:
-                    btn = self.page.locator("a, button").filter(
-                        has_text=re.compile(r"상품등록")
-                    )
-                    if await btn.count() > 0:
-                        try:
-                            async with self.page.expect_navigation(
-                                timeout=15000, wait_until="domcontentloaded"
-                            ):
-                                await btn.first.click()
-                        except Exception:
-                            await btn.first.click()
-                            await self._sleep_unless_aborted(1.5)
-                        step("点击 상품등록")
-                        cur = self.page.url or ""
-                        if "login" in cur or "p_login" in cur:
-                            result["error"] = "登录后重新打开上架页"
-                            step(result["error"])
-                            return result
+                    cur = await _open_sell()
+                    step("跳转到上架页")
+                    if "login" in cur or "p_login" in cur:
+                        result["error"] = "登录后重新打开上架页"
+                        step(result["error"])
+                        return result
+                    if "/sell/?" not in cur and not cur.rstrip("/").endswith("/sell"):
+                        btn = self.page.locator(
+                            'a[href="/sell/"], a[href*="/sell/?"], a.trade-btn-blue'
+                        ).filter(has_text=self._SELL_REGISTER_LABEL)
+                        if await btn.count() > 0:
+                            try:
+                                async with self.page.expect_navigation(
+                                    timeout=15000, wait_until="domcontentloaded"
+                                ):
+                                    await btn.first.click(timeout=10000)
+                            except Exception:
+                                await btn.first.click(timeout=10000)
+                                await self._sleep_unless_aborted(1.5)
+                            step("点击 상품등록")
+                            cur = self.page.url or ""
+                            if "login" in cur or "p_login" in cur:
+                                result["error"] = "登录后重新打开上架页"
+                                step(result["error"])
+                                return result
 
             await self._dismiss_blocking_popups()
 
@@ -359,14 +393,31 @@ class CreateListingMixin:
                     step(result["error"])
                     return result
                 step(f"数量区间 {qty_min} ~ {qty_max}")
-                # 100 / 1000만당
+                # 100 / 1000만당；写完再按快照恢复数量（切 만 会冲掉 min/max）
+                qty_snap = await self._snapshot_edit_qty()
                 div_ok = await self._ensure_split_division_unit(
-                    trade_abs, restore=False
+                    trade_abs, qty_snap, restore=True
                 )
                 if not div_ok:
                     div_ok = await self._ensure_split_division_unit(
-                        trade_abs, restore=False
+                        trade_abs, qty_snap, restore=True
                     )
+                if not div_ok:
+                    # 页面已显示目标数字则放行（校验过严时仍可继续写价）
+                    try:
+                        shown = int(
+                            await self.page.evaluate(
+                                """() => {
+                                  const dig = (v) => parseInt(String(v||'').replace(/[^0-9]/g,''),10)||0;
+                                  return dig(document.getElementById('user_division_unit')?.value)
+                                    || dig(document.getElementById('user_division_unit_tmp')?.value);
+                                }"""
+                            )
+                            or 0
+                        )
+                        div_ok = shown == int(trade_unit)
+                    except Exception:
+                        div_ok = False
                 if not div_ok:
                     result["error"] = f"填写分割单位失败（{trade_unit}만당）"
                     step(result["error"])
@@ -546,23 +597,95 @@ class CreateListingMixin:
             await self._skip_premium_upsell()
             await self._dismiss_blocking_popups()
 
-            ok = False
+            # 成功页：/sell/index_view.html「상품이 정상적으로 등록되었습니다」
+            # 勿用 confirmed 冒充成功；也勿把 index_view 当成仍停在填表页
+            left_form = False
+            page_err = ""
+
+            async def _listing_success_state() -> tuple[bool, str]:
+                try:
+                    st = await self.page.evaluate(
+                        """() => {
+                          const url = location.href || '';
+                          const body = (document.body && document.body.innerText) || '';
+                          if (/index_view\\.html/i.test(url)) return [true, 'index_view'];
+                          if (/정상적으로\\s*등록/.test(body)) return [true, 'body'];
+                          if (/sell_regist|myroom/i.test(url)) return [true, 'myroom'];
+                          if (/\\/sell\\/(?:list|regist)/i.test(url)
+                              && !/index_view/i.test(url)
+                              && !/sell\\/\\?/.test(url)
+                              && !/\\/sell\\/?$/.test(url.split('#')[0]))
+                            return [true, 'sell_list'];
+                          const warn =
+                            document.getElementById('warn_txt')
+                            || document.getElementById('warn_price_txt')
+                            || document.getElementById('warn_quantity_txt')
+                            || document.querySelector('.warn, .error, .alert');
+                          const t = ((warn && warn.innerText) || '').trim();
+                          if (t && t.length < 200) return [false, t];
+                          const m = body.match(
+                            /(?:등록\\s*실패|중복\\s*등록|이미\\s*등록|오류|실패)[^\\n]{0,80}/
+                          );
+                          return [false, m ? m[0].trim() : ''];
+                        }"""
+                    )
+                    if isinstance(st, (list, tuple)) and len(st) >= 2:
+                        return bool(st[0]), str(st[1] or "")
+                    return False, ""
+                except Exception:
+                    return False, ""
+
             for _ in range(24):
                 await self._sleep_unless_aborted(0.5)
-                url = self.page.url or ""
-                if "sell_regist" in url or "myroom" in url:
-                    ok = True
+                ok_flag, tip = await _listing_success_state()
+                if ok_flag:
+                    left_form = True
                     break
-                if "/sell/?" not in url and "/sell/" in url:
-                    # 填写分割单位失败（
-                    if "list" in url or "regist" in url:
-                        ok = True
-                        break
+                if tip:
+                    page_err = tip
+                    break
                 await self._dismiss_blocking_popups()
                 await self._skip_premium_upsell()
 
-            result["ok"] = True if ok or confirmed else True
-            step("리니지클래식")
+            if left_form:
+                result["ok"] = True
+                result["error"] = ""
+                step("판매등록 完成（成功页 index_view / 已离开上架页）")
+                # 批量上架：从成功页回到填表页，供下一区服复用
+                if batch:
+                    try:
+                        more = self.page.locator("a, button").filter(
+                            has_text=re.compile(r"추가\s*등록")
+                        )
+                        if await more.count() > 0:
+                            try:
+                                async with self.page.expect_navigation(
+                                    timeout=12000, wait_until="domcontentloaded"
+                                ):
+                                    await more.first.click()
+                            except Exception:
+                                await more.first.click()
+                                await self._sleep_unless_aborted(1.0)
+                            step("点击 추가 등록하기")
+                        else:
+                            await self.page.goto(
+                                sell_url,
+                                wait_until="domcontentloaded",
+                                timeout=45000,
+                            )
+                            await self._sleep_unless_aborted(0.8)
+                            step("返回上架填表页")
+                        self._auto_list_sell_open = True  # type: ignore[attr-defined]
+                    except Exception as exc:
+                        step(f"返回上架页失败: {exc}")
+                        try:
+                            self._auto_list_sell_open = False  # type: ignore[attr-defined]
+                        except Exception:
+                            pass
+            else:
+                result["ok"] = False
+                result["error"] = page_err or "点击注册后仍停留在上架页（可能未真正挂上）"
+                step(result["error"])
             return result
         except Exception as exc:
             result["error"] = str(exc)
@@ -785,9 +908,14 @@ class CreateListingMixin:
     ) -> tuple[str, int]:
         """选择数量填写单位.
 
-        분할单价单优先「만」：setUnit(억) 无法表达 100만당，会把개당框清空。
-        无분할单位时整亿仍用「억」直接填 1/5，避免 50000만 被站点改坏。
+        整亿区间优先「억」（尤其 1억~10억）：用「만」会写成 100000，站点常截断/清空。
+        분할单价单在随后单独写 100/1000만당（必要时再切 만）。
+        无分割单位时整亿仍用「억」直接填 1/5，避免 50000만 被站点改坏。
         """
+        if min_abs % 100_000_000 == 0 and max_abs % 100_000_000 == 0:
+            # ≥5억 上限用 억，避免 50000+ 万位数字
+            if max_abs >= 500_000_000 or not prefer_man:
+                return "억", 100_000_000
         if prefer_man and min_abs % 10_000 == 0 and max_abs % 10_000 == 0:
             return "만", 10_000
         if min_abs % 100_000_000 == 0 and max_abs % 100_000_000 == 0:
@@ -1043,20 +1171,25 @@ class CreateListingMixin:
                           const sid = document.querySelector('[name=search_server]')?.value || '';
                           const inp = document.querySelector('#searchRegGameServer')?.value || '';
                           const wrap = document.querySelector('.g_search_wrapper')?.innerText || '';
+                          // 红字「게임 및 서버를 선택해주세요」= 仅搜索框有字、未真正选中
+                          const warn = (wrap + (document.body?.innerText || '')).slice(0, 800);
+                          if (/게임\\s*및\\s*서버를\\s*선택/.test(warn)
+                              && !(sid && sid !== '0' && sid !== 'all'))
+                            return false;
                           const blob = (gt + inp + wrap).replace(/\\s+/g, '');
                           const kw = (gameKw || '').replace(/\\s+/g, '');
                           const gameOk = (kw && blob.includes(kw)) || !!(gid && gid !== '0');
                           if (!gameOk) return false;
+                          // 必须有 server id，不能只靠输入框明文（否则会误判已选服）
+                          if (!(sid && sid !== '0' && sid !== 'all')) return false;
                           const want = (server || '').replace(/\\s+/g, '');
                           const wantBase = (base || '').replace(/\\s+/g, '');
                           const sblob = (st + inp + wrap).replace(/\\s+/g, '');
                           if (want && sblob.includes(want)) return true;
                           if (wantBase && sblob.includes(wantBase)) return true;
-                          if (sid && sid !== '0' && sid !== 'all') return true;
-                          // 만당만（千万口径 > 리니지클래식만당
-                          if (inp.includes('>') && wantBase && inp.replace(/\\s+/g,'').includes(wantBase))
+                          if (st && wantBase && st.replace(/\\s+/g, '').includes(wantBase))
                             return true;
-                          return false;
+                          return true; // sid 已有效
                         }""",
                         {
                             "gameKw": game_keyword,
@@ -1158,7 +1291,8 @@ class CreateListingMixin:
         except Exception:
             pass
 
-        return await _picked_ok()
+        # 禁止仅凭搜索框明文判定已选服（会出现红字「게임 및 서버를 선택해주세요」）
+        return False
 
     async def _fill_general_quantity(self, quantity: str) -> bool:
         """写入一般销售数量，如 1억 / 5000만."""

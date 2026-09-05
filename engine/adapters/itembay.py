@@ -53,41 +53,96 @@ class ItembayAdapter(PlatformAdapter):
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self.profile_path = profile_dir("itembay")
+        self._closing_intentionally = False
+        self._browser_suppressed = False
 
     async def ensure_browser(
-        self, headless: bool = False, *, foreground: bool = False
-    ) -> None:
+        self,
+        headless: bool = False,
+        *,
+        foreground: bool = False,
+        launch: bool = False,
+        force: bool = False,
+    ) -> bool:
+        _ = launch
         from adapters.browser_util import (
-            context_alive,
+            bind_active_page,
+            clear_profile_locks,
+            dismiss_restore_bubble,
+            is_blank_url,
+            kill_stale_chromium,
             launch_persistent,
+            profile_launch_lock,
+            session_alive,
             show_browser_window,
+            try_reconnect_over_cdp,
+            wire_browser_session,
         )
 
-        if await context_alive(self._context) and self._page:
-            # 仅登录等需要前台时抬起；自动化不 bring_to_front，也不在此强制最小化
-            # （避免 login→check_status 把窗口又压下去）
-            if foreground and not headless:
-                await show_browser_window(self._page)
-            return
-        self._context = None
-        self._page = None
-        if self._pw:
-            try:
-                await self._pw.stop()
-            except Exception:
-                pass
-            self._pw = None
-        self._pw, self._context, self._page = await launch_persistent(
-            self.profile_path,
-            headless=headless,
-            locale="ko-KR",
-            foreground=foreground,
-        )
+        if force:
+            self._browser_suppressed = False
+
+        async with profile_launch_lock(self.profile_path):
+            bind_active_page(self, self._context, self._page)
+            if self._page and await session_alive(self._context, self._page):
+                if foreground and not headless:
+                    await show_browser_window(self._page)
+                    try:
+                        cur = (self._page.url or "").strip()
+                        if is_blank_url(cur) or "itembay.com" not in cur:
+                            await self._page.goto(
+                                "https://www.itembay.com/",
+                                wait_until="domcontentloaded",
+                                timeout=45000,
+                            )
+                            await dismiss_restore_bubble(self._page)
+                    except Exception:
+                        pass
+                return True
+            if self._context is not None or self._pw is not None:
+                self._browser_suppressed = True
+            self._context = None
+            self._page = None
+            if not force:
+                return False
+            reconnected = await try_reconnect_over_cdp(self.profile_path)
+            if reconnected:
+                self._pw, self._context, self._page = reconnected
+                wire_browser_session(self)
+                bind_active_page(self, self._context, self._page)
+                if self._page and await session_alive(self._context, self._page):
+                    if foreground and not headless:
+                        await show_browser_window(self._page)
+                    return True
+            await self.close()
+            kill_stale_chromium(self.profile_path)
+            clear_profile_locks(self.profile_path)
+            self._pw, self._context, self._page = await launch_persistent(
+                self.profile_path,
+                headless=headless,
+                locale="ko-KR",
+                foreground=foreground,
+                start_url=(
+                    "https://www.itembay.com/" if foreground and not headless else None
+                ),
+            )
+            wire_browser_session(self)
+            bind_active_page(self, self._context, self._page)
+            return bool(
+                self._page
+                and await session_alive(self._context, self._page)
+            )
 
     @property
     def page(self) -> Page:
+        from adapters.browser_util import bind_active_page
+
         if not self._page:
-            raise RuntimeError("Browser not started")
+            bind_active_page(self, self._context, self._page)
+        if not self._page:
+            raise RuntimeError(
+                "浏览器未连接，请先点「登录」或「启动浏览器」"
+            )
         return self._page
 
     async def login(
@@ -97,12 +152,31 @@ class ItembayAdapter(PlatformAdapter):
     ) -> dict[str, Any]:
         from adapters.login_util import try_fill_login, wait_until_logged_in
 
-        await self.ensure_browser(headless=False, foreground=True)
-        status = await self.check_status(navigate=True)
+        if not await self.ensure_browser(
+            headless=False, foreground=True, force=True
+        ):
+            return {
+                "logged_in": False,
+                "username": "",
+                "balance": "",
+                "error": "无法启动浏览器",
+            }
+        from adapters.browser_util import bind_active_page
+
+        bind_active_page(self, self._context, self._page)
+        try:
+            await self.page.goto(
+                "https://www.itembay.com/login",
+                wait_until="domcontentloaded",
+                timeout=45000,
+            )
+        except Exception:
+            pass
+        status = await self.check_status(navigate=False, launch_browser=False)
         if status.get("logged_in"):
             return status
 
-        await try_fill_login(
+        filled = await try_fill_login(
             self.page,
             username=username,
             password=password,
@@ -111,23 +185,61 @@ class ItembayAdapter(PlatformAdapter):
                 "https://www.itembay.com/member/login",
             ],
         )
-        # Captcha / 2FA may still need manual help — poll without reloading
+        if not filled:
+            try:
+                from adapters.browser_util import show_browser_window
+
+                await show_browser_window(self.page)
+            except Exception:
+                pass
         status = await wait_until_logged_in(
-            lambda: self.check_status(navigate=False),
+            lambda: self.check_status(navigate=False, launch_browser=False),
             timeout_sec=240,
             interval=3.0,
         )
+        if not status.get("logged_in") and not filled:
+            status = dict(status or {})
+            status["fill_failed"] = True
+            status["error"] = (
+                "已读取账号，但未能自动填入登录框，请在浏览器中手动填写或重试登录"
+            )
         if status.get("logged_in"):
-            # Pull username + 마일리지 from mybay main
-            try:
-                status = await self.check_status(navigate=True)
-            except Exception:
-                pass
+            from adapters.browser_util import (
+                dismiss_restore_bubble,
+                session_alive,
+                show_browser_window,
+            )
+
+            if await session_alive(self._context, self._page):
+                try:
+                    await self.page.goto(
+                        "https://www.itembay.com/",
+                        wait_until="domcontentloaded",
+                        timeout=45000,
+                    )
+                    await dismiss_restore_bubble(self.page)
+                    await show_browser_window(self.page)
+                    status = await self.check_status(
+                        navigate=False, launch_browser=False
+                    )
+                except Exception:
+                    pass
         return status
 
-    async def check_status(self, *, navigate: bool = True) -> dict[str, Any]:
+    async def check_status(
+        self, *, navigate: bool = True, launch_browser: bool = False
+    ) -> dict[str, Any]:
         """Login state + balance from https://www.itembay.com/mybay/mybayMainView"""
-        await self.ensure_browser(headless=False)
+        if not await self.ensure_browser(
+            headless=False, force=launch_browser
+        ):
+            return {
+                "logged_in": False,
+                "username": "",
+                "balance": "",
+                "browser_closed": True,
+                "profile_path": str(self.profile_path),
+            }
         if navigate:
             try:
                 await self.page.goto(
@@ -857,7 +969,11 @@ class ItembayAdapter(PlatformAdapter):
           판매진행 → mybayStatusGiveList
         Default: all three.
         """
-        await self.ensure_browser(headless=False)
+        if not await self.ensure_browser(headless=False):
+            if not await self.ensure_browser(headless=False, force=True):
+                raise RuntimeError(
+                    "浏览器未连接，请先点「登录」完成登录后再刷新挂单"
+                )
         stage_urls = [
             (
                 "판매등록",
@@ -1610,10 +1726,25 @@ class ItembayAdapter(PlatformAdapter):
         }
 
     async def close(self) -> None:
-        if self._context:
-            await self._context.close()
-            self._context = None
-            self._page = None
-        if self._pw:
-            await self._pw.stop()
-            self._pw = None
+        self._closing_intentionally = True
+        profile = self.profile_path
+        try:
+            if self._context:
+                try:
+                    await self._context.close()
+                except Exception:
+                    pass
+                self._context = None
+                self._page = None
+            if self._pw:
+                try:
+                    await self._pw.stop()
+                except Exception:
+                    pass
+                self._pw = None
+        finally:
+            self._closing_intentionally = False
+        from adapters.browser_util import clear_profile_locks, kill_stale_chromium
+
+        kill_stale_chromium(profile)
+        clear_profile_locks(profile)

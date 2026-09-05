@@ -10,8 +10,6 @@ from core.compare import normalize_server_key
 # Job label → keywords in 挂单 title/game
 LABEL_GAME_HINTS: dict[str, list[str]] = {
     "塔2": ["아이온2", "아이온", "aion2", "aion"],
-    "天堂经典": ["리니지클래식", "리니지", "lineage"],
-    "sol": ["솔", "인챈트", "sol", "enchant", "SOL"],
 }
 
 
@@ -83,16 +81,11 @@ def order_matches_label(order: dict[str, Any], label: str) -> bool:
 
 
 def label_from_order(order: dict[str, Any]) -> str | None:
-    """Detect job label (塔2 / 天堂经典 / sol) from hang-order game/title/server."""
+    """Detect job label from hang-order game/title/server (仅塔2)."""
     blob = _order_blob(order)
-    # Prefer more specific hints first
-    for label, hints in (
-        ("sol", LABEL_GAME_HINTS["sol"]),
-        ("天堂经典", LABEL_GAME_HINTS["天堂经典"]),
-        ("塔2", LABEL_GAME_HINTS["塔2"]),
-    ):
-        if any(h.lower() in blob for h in hints):
-            return label
+    hints = LABEL_GAME_HINTS.get("塔2", [])
+    if any(h.lower() in blob for h in hints):
+        return "塔2"
     return None
 
 

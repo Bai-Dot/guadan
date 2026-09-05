@@ -40,20 +40,38 @@ class ItemmaniaSellListMixin:
         )
 
     async def _wait_sell_list_ready(self) -> None:
-        """Wait for list chrome / cards / empty-state after navigation."""
+        """Wait for list chrome / ``#frmList`` after navigation.
+
+        实页（판매등록물품）必有 ``form#frmList``；仅匹配文案会误判其它 myroom 页。
+        """
         try:
-            await self.page.wait_for_function(
-                """() => {
-                  const t = document.body?.innerText || '';
-                  return /전체\\s*숨김|숨김\\s*해제|판매등록물품|등록된\\s*물품이\\s*없습니다|물품이\\s*없습니다/.test(t)
-                    || /sell_regist_view\\.html\\?id=\\d+/.test(document.documentElement.innerHTML)
-                    || document.querySelector('.page_nums, a[href*=\"page=\"]');
-                }""",
-                timeout=12000,
+            await self.page.wait_for_selector("#frmList", timeout=12000)
+        except Exception:
+            try:
+                await self.page.wait_for_function(
+                    """() => {
+                      if (document.getElementById('frmList')) return true;
+                      const t = document.body?.innerText || '';
+                      return /전체\\s*숨김|숨김\\s*해제|등록된\\s*물품이\\s*없습니다/.test(t)
+                        || document.querySelector('.page_nums, a[href*=\"page=\"]');
+                    }""",
+                    timeout=6000,
+                )
+            except Exception:
+                pass
+        await asyncio.sleep(0.35)
+
+    async def _page_has_frm_list(self) -> bool:
+        try:
+            from adapters.browser_util import safe_evaluate
+
+            return bool(
+                await safe_evaluate(
+                    self.page, "() => !!document.getElementById('frmList')"
+                )
             )
         except Exception:
-            pass
-        await asyncio.sleep(0.5)
+            return False
 
     async def _current_sell_list_page(self) -> int:
         try:
@@ -107,15 +125,50 @@ class ItemmaniaSellListMixin:
                     "Itemmania 未登录（已跳转登录页）。请先在 UI 点击 Mania「登录」，"
                     "在弹出的 Chromium 中完成验证码后再刷新挂单。"
                 )
+            # URL 对但 DOM 无 frmList（改价/行情页残留、半加载）→ 强制重进
+            if not await self._page_has_frm_list():
+                await self._goto_sell_list(pn)
             return
         await self._goto_sell_list(pn)
 
-    async def _goto_sell_list(self, page_num: int = 1) -> None:
-        await self.page.goto(
-            self._sell_list_url(page_num),
-            wait_until="domcontentloaded",
-            timeout=45000,
+    @staticmethod
+    def _is_nav_timeout(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return any(
+            x in msg
+            for x in (
+                "err_timed_out",
+                "err_connection",
+                "err_network",
+                "err_empty_response",
+                "err_internet_disconnected",
+                "timeout",
+                "timed out",
+                "net::",
+            )
         )
+
+    async def _goto_sell_list(self, page_num: int = 1) -> None:
+        """打开销售注册列表；网络超时自动重试 2～3 次。"""
+        url = self._sell_list_url(page_num)
+        last: BaseException | None = None
+        for attempt in range(3):
+            try:
+                await self.page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=60000 if attempt else 45000,
+                )
+                last = None
+                break
+            except Exception as exc:
+                last = exc
+                if attempt + 1 >= 3 or not self._is_nav_timeout(exc):
+                    raise
+                await asyncio.sleep(1.5 * (attempt + 1))
+        if last is not None:
+            raise last
+
         await asyncio.sleep(1.0 if int(page_num or 1) == 1 else 0.8)
         if self._is_login_url(self.page.url):
             raise RuntimeError(
@@ -130,6 +183,18 @@ class ItemmaniaSellListMixin:
             raise RuntimeError(
                 "Itemmania 未登录（已跳转登录页）。请先在 UI 点击 Mania「登录」。"
             )
+        # 半加载/错页：再冲一次（不抛错，交给调用方/POST 兜底）
+        if not await self._page_has_frm_list():
+            try:
+                await self.page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+                await asyncio.sleep(0.8)
+                await self._wait_sell_list_ready()
+            except Exception:
+                pass
 
     async def _scrape_sell_list_rows(
         self, html: str | None = None
@@ -139,7 +204,10 @@ class ItemmaniaSellListMixin:
         ``html=None`` → current page DOM. Otherwise parse via hidden iframe
         (so innerText works) without navigating.
         """
-        rows = await self.page.evaluate(
+        from adapters.browser_util import safe_evaluate
+
+        rows = await safe_evaluate(
+            self.page,
             """(htmlArg) => {
               let document = window.document;
               let cleanup = null;
@@ -198,6 +266,16 @@ class ItemmaniaSellListMixin:
                   const gameM = t.match(/(아이온2|아이온|리니지클래식|리니지)/);
                   if (gameM) game = gameM[1];
                 }
+                // M 站表格：td.first > strong + p.f_gray
+                if (root && root.querySelector) {
+                  const firstTd = root.querySelector('td.first');
+                  if (firstTd) {
+                    const strong = firstTd.querySelector('strong');
+                    if (strong && !game) game = textOf(strong);
+                    const gray = firstTd.querySelector('p.f_gray');
+                    if (gray && !server) server = textOf(gray);
+                  }
+                }
                 // [5,000만 ~ 3억] 区间  or  [수량 : 5억] 一般总价数量
                 const bracket = t.match(/\\[([^\\]]+)\\]/);
                 let qtyRaw = bracket ? bracket[1].replace(/\\s+/g, '') : '';
@@ -212,23 +290,70 @@ class ItemmaniaSellListMixin:
                   );
                   if (bare) qtyRaw = bare[1];
                 }
-                const unitPer = t.match(/1,?000\\s*만\\s*당\\s*([\\d,]+)\\s*원/)
-                  || t.match(/천만\\s*당\\s*([\\d,]+)\\s*원/)
-                  || t.match(/100\\s*만\\s*당\\s*([\\d,]+)\\s*원/)
-                  || t.match(/([\\d,]+)\\s*원\\s*\\(\\s*천만/)
-                  || t.match(/([\\d,]+)\\s*원\\s*\\(\\s*100만/);
+                const unitPer = (() => {
+                  const moneyTd = root && root.querySelector
+                    ? root.querySelector('td.td_money, td.right.td_money')
+                    : null;
+                  const moneyText = moneyTd ? textOf(moneyTd) : t;
+                  return moneyText.match(/1,?000\\s*만\\s*당\\s*([\\d,]+)\\s*원/)
+                    || moneyText.match(/1,?000\\s*만\\s*당[\\s\\S]{0,48}?([\\d,]+)\\s*원/)
+                    || moneyText.match(/천만\\s*당\\s*([\\d,]+)\\s*원/)
+                    || moneyText.match(/천만\\s*당[\\s\\S]{0,48}?([\\d,]+)\\s*원/)
+                    || moneyText.match(/100\\s*만\\s*당\\s*([\\d,]+)\\s*원/)
+                    || moneyText.match(/100\\s*만\\s*당[\\s\\S]{0,48}?([\\d,]+)\\s*원/)
+                    || t.match(/1,?000\\s*만\\s*당\\s*([\\d,]+)\\s*원/)
+                    || t.match(/1,?000\\s*만\\s*당[\\s\\S]{0,48}?([\\d,]+)\\s*원/)
+                    || t.match(/천만\\s*당\\s*([\\d,]+)\\s*원/)
+                    || t.match(/천만\\s*당[\\s\\S]{0,48}?([\\d,]+)\\s*원/)
+                    || t.match(/100\\s*만\\s*당\\s*([\\d,]+)\\s*원/)
+                    || t.match(/100\\s*만\\s*당[\\s\\S]{0,48}?([\\d,]+)\\s*원/)
+                    || t.match(/([\\d,]+)\\s*원\\s*\\(\\s*천만/)
+                    || t.match(/([\\d,]+)\\s*원\\s*\\(\\s*100만/);
+                })();
                 // 仅看数量段是否区间；勿用整卡文字（邻近单的 ~ / 만당 会污染）
                 const qtyIsRange = /~|～/.test(qtyRaw);
-                const isFixedQty = /수량/.test(bracket ? bracket[1] : '');
+                let isFixedQty = /수량/.test(bracket ? bracket[1] : '');
+                const tradeTitle = root && root.querySelector
+                  ? root.querySelector('.trade_title')
+                  : null;
+                const titleStr = (tradeTitle ? textOf(tradeTitle) : t);
+                const titleHasRange = (() => {
+                  const tp = titleStr.split('~');
+                  if (tp.length >= 4 && /[만억]/.test(tp[1] || '') && /[만억]/.test(tp[2] || '')) {
+                    return true;
+                  }
+                  return /[\\d,.]+[만억]\\s*[~～]\\s*[\\d,.]+[만억]/.test(titleStr);
+                })();
+                const inTrade = /거래\\s*중|거래중/.test(t);
+                // 标题 ~1억~5억~ → 分单；交易中列表也可能显示 [수량 : 5억]
+                if (isFixedQty) {
+                  const tp = titleStr.split('~');
+                  if (tp.length >= 4 && /[만억]/.test(tp[1] || '') && /[만억]/.test(tp[2] || '')) {
+                    isFixedQty = false;
+                  } else if (/[\\d,.]+[만억]\\s*[~～]\\s*[\\d,.]+[만억]/.test(titleStr)) {
+                    isFixedQty = false;
+                  } else if (bracket && /[~～]/.test(bracket[1]) && !/수량/.test(bracket[1])) {
+                    isFixedQty = false;
+                  } else if (/1,?000\\s*만\\s*당|천만\\s*당|100\\s*만\\s*당/.test(t)) {
+                    isFixedQty = false;
+                  }
+                }
                 // 「수량 : N」固定数量 → 一律总价（忽略邻近卡误入的 만당）
-                const isUnit = isFixedQty ? false : (!!unitPer || qtyIsRange);
+                const isUnit = isFixedQty
+                  ? false
+                  : (!!unitPer || qtyIsRange || titleHasRange);
                 const priceM = t.match(/([\\d,]+)\\s*원/);
                 let unit = 0, total = 0, priceMode = 'total';
                 if (isUnit) {
                   priceMode = 'unit';
-                  unit = unitPer
-                    ? parseInt(unitPer[1].replace(/,/g, ''), 10)
-                    : (priceM ? parseInt(priceM[1].replace(/,/g, ''), 10) : 0);
+                  if (unitPer) {
+                    unit = parseInt(unitPer[1].replace(/,/g, ''), 10);
+                  } else if (titleHasRange && (inTrade || !unitPer)) {
+                    // 交易中无「N만당」时 50,000 等多为成交额，不能当单价
+                    unit = 0;
+                  } else {
+                    unit = priceM ? parseInt(priceM[1].replace(/,/g, ''), 10) : 0;
+                  }
                   total = unit;
                 } else {
                   // 一般总价：取卡内「N원」中合理售价（排除日期等）
@@ -243,14 +368,18 @@ class ItemmaniaSellListMixin:
                   unit = total;
                   priceMode = 'total';
                 }
-                const titleM = t.match(/\\[[^\\]]+\\]\\s*(.+?)\\s*(?:1,?000\\s*만\\s*당|100\\s*만\\s*당|천만\\s*당|[\\d,]+\\s*원)/)
-                  || t.match(/((?:[\\d,.]+[만억천]?\\s*)?게임머니\\s*팝니다\\.?)/);
-                const hidden = /숨김\\s*상태|숨김상태/.test(t);
+                const titleM = titleStr
+                  || t.match(/\\[[^\\]]+\\]\\s*(.+?)\\s*(?:1,?000\\s*만\\s*당|100\\s*만\\s*당|천만\\s*당|[\\d,]+\\s*원)/)?.[1]
+                  || t.match(/((?:[\\d,.]+[만억천]?\\s*)?게임머니\\s*팝니다\\.?)/)?.[1];
+                const hidden = /숨김\\s*상태|숨김상태/.test(t)
+                  || !!(root && root.querySelector
+                    && (root.querySelector('td.block_item, .block_item')
+                      || root.querySelector('.tr_overlay')));
                 return {
                   order_id: oid || '',
                   game: game || '',
                   server: server || '',
-                  title: (titleM ? titleM[1] : t).trim().slice(0, 120),
+                  title: String(titleM || t).trim().slice(0, 120),
                   quantity: qtyRaw || '',
                   total_price: total,
                   unit_price: unit,
@@ -269,6 +398,33 @@ class ItemmaniaSellListMixin:
                 seen.add(key);
                 out.push(row);
               };
+
+              // 0) M 站表格行（g_blue_table tb_list）
+              for (const tr of document.querySelectorAll(
+                'table.tb_list tbody tr, table.g_blue_table tbody tr'
+              )) {
+                const chk = tr.querySelector('input[name="check[]"]');
+                let oid = chk ? String(chk.value || '').trim() : '';
+                if (!oid) {
+                  const blob = tr.innerHTML || '';
+                  const im = blob.match(/hideSelect',\\s*'(\\d{10,})'/i)
+                    || blob.match(/showSelect',\\s*'(\\d{10,})'/i)
+                    || blob.match(/deleteSelect',\\s*'(\\d{10,})'/i);
+                  if (im) oid = im[1];
+                }
+                const link = tr.querySelector(
+                  'a[href*="sell_regist_view"], a[href*="sell_re_reg"], a[href*="id="]'
+                );
+                let href = link ? (link.href || link.getAttribute('href') || '') : '';
+                if (!oid && href) {
+                  const im = href.match(/[?&]id=(\\d{10,})/i);
+                  if (im) oid = im[1];
+                }
+                if (!oid) continue;
+                const text = textOf(tr).slice(0, 400);
+                if (!/원/.test(text) && !/게임머니|아이템|계정/.test(text)) continue;
+                push(parseCard(tr, text, href, oid));
+              }
 
               // 1) Links to detail / edit
               for (const a of document.querySelectorAll('a[href]')) {
@@ -427,7 +583,7 @@ class ItemmaniaSellListMixin:
     def _rows_to_my_orders(self, rows: list[dict[str, Any]]) -> list[MyOrder]:
         result: list[MyOrder] = []
         from core.market_align import enrich_order_game_server
-        from core.pricing import qty_has_range, resolve_qty_from_title
+        from core.pricing import is_fixed_qty_order, qty_has_range, resolve_qty_from_title
 
         for r in rows or []:
             server = str(r.get("server") or "")
@@ -453,8 +609,12 @@ class ItemmaniaSellListMixin:
                 if qm2:
                     qty = qm2.group(1).replace(" ", "")
 
-            is_fixed = bool(
-                re.search(r"수량\s*[:：]", f"{qty} {card_text}", re.I)
+            is_fixed = is_fixed_qty_order(
+                {
+                    "quantity": qty,
+                    "title": title,
+                    "raw": {"card_text": card_text, "quantity": r.get("quantity")},
+                }
             )
             # 缺/不足区间 → 用标题 ``~1억~5억~`` 槽回填；固定数量单不改
             qty = resolve_qty_from_title(
@@ -528,7 +688,14 @@ class ItemmaniaSellListMixin:
 
     async def fetch_my_orders(self) -> list[MyOrder]:
         """Parse 판매등록물품 cards on sell_regist — all pagination pages (UI)."""
-        await self.ensure_browser(headless=False)
+        from adapters.browser_util import bind_active_page, session_alive
+
+        bind_active_page(self, self._context, self._page)
+        if not self._page or not await session_alive(self._context, self._page):
+            if not await self.ensure_browser(headless=False, force=False):
+                raise RuntimeError(
+                    "浏览器未连接，请先点「登录」完成登录后再刷新挂单"
+                )
         await self._goto_sell_list(1)
 
         all_rows: list[dict[str, Any]] = []
@@ -776,6 +943,250 @@ class ItemmaniaSellListMixin:
         await self._dismiss_blocking_popups()
         return {"ok": True, "how": f"click:{process}", "err": ""}
 
+    async def _page_has_trade_id(self, trade_id: str) -> bool:
+        tid = str(trade_id or "").strip()
+        if not tid:
+            return False
+        try:
+            return bool(
+                await self.page.evaluate(
+                    """(tid) => {
+                      const html = document.documentElement?.innerHTML || '';
+                      if (html.includes(tid)) return true;
+                      const inp = document.querySelector(
+                        `input[name="check[]"][value="${tid}"]`
+                      );
+                      return !!inp;
+                    }""",
+                    tid,
+                )
+            )
+        except Exception:
+            return False
+
+    async def _trade_still_hidden(self, trade_id: str) -> bool | None:
+        """当前页该单是否仍隐藏；找不到该单返回 None。"""
+        tid = str(trade_id or "").strip()
+        if not tid:
+            return None
+        try:
+            state = await self.page.evaluate(
+                """(tid) => {
+                  const roots = Array.from(document.querySelectorAll(
+                    'table.tb_list tbody tr, table.g_blue_table tbody tr, li, article'
+                  ));
+                  for (const root of roots) {
+                    const html = root.innerHTML || '';
+                    const chk = root.querySelector('input[name="check[]"]');
+                    const idOk = (chk && String(chk.value || '') === tid)
+                      || html.includes(tid);
+                    if (!idOk) continue;
+                    const t = (root.innerText || '');
+                    const hidden = /숨김\\s*상태|숨김상태/.test(t)
+                      || !!root.querySelector(
+                        'td.block_item, .block_item, .tr_overlay'
+                      );
+                    return { found: true, hidden };
+                  }
+                  return { found: false, hidden: false };
+                }""",
+                tid,
+            )
+            if not state or not state.get("found"):
+                return None
+            return bool(state.get("hidden"))
+        except Exception:
+            return None
+
+    async def _find_sell_list_page_for_order(self, trade_id: str) -> int | None:
+        """在销售注册列表翻页定位 trade_id，返回页码。"""
+        tid = str(trade_id or "").strip()
+        if not tid:
+            return None
+        try:
+            await self._ensure_on_sell_list(1)
+        except Exception:
+            return None
+        page_nums = await self._sell_list_page_numbers()
+        max_page = max(page_nums) if page_nums else 1
+        for pn in range(1, min(max_page, 80) + 1):
+            if pn > 1:
+                try:
+                    if not await self._click_sell_list_page(pn):
+                        await self._goto_sell_list(pn)
+                except Exception:
+                    try:
+                        await self._goto_sell_list(pn)
+                    except Exception:
+                        continue
+            if await self._page_has_trade_id(tid):
+                return pn
+            more = await self._sell_list_page_numbers()
+            if more:
+                max_page = max(max_page, max(more))
+        return None
+
+    async def _click_row_trade_action(
+        self,
+        process: str,
+        trade_id: str,
+    ) -> dict[str, Any]:
+        """点击单行操作按钮（M 站 list_icon / tr_overlay 해제）。
+
+        实页隐藏态：``td.block_item > .tr_overlay > button.btn_base``
+        onclick=``tradeProcess('showSelect','ID', '1', '')``，文案「해제」。
+        """
+        from adapters.browser_util import silence_native_dialogs
+
+        tid = str(trade_id or "").strip()
+        if not tid:
+            return {"ok": False, "how": "", "err": "empty trade_id"}
+        await silence_native_dialogs(self.page)
+        try:
+            hit = await self.page.evaluate(
+                """({ process, tradeId }) => {
+                  const hasId = (el) => {
+                    const oc = el.getAttribute('onclick') || '';
+                    return oc.includes(process) && oc.includes(tradeId);
+                  };
+                  const isUnhideText = (el) => {
+                    const t = String(el.innerText || el.textContent || '')
+                      .replace(/\\s+/g, ' ').trim();
+                    return /^(숨김\\s*)?해제$/.test(t) || t === '해제';
+                  };
+                  let el = null;
+                  if (process === 'showSelect') {
+                    el = Array.from(document.querySelectorAll(
+                      'td.block_item .tr_overlay button, td.block_item button.btn_base,'
+                      + ' .tr_overlay button'
+                    )).find(hasId);
+                    if (!el) {
+                      el = Array.from(document.querySelectorAll(
+                        'button, a, input[type="button"]'
+                      )).find(hasId);
+                    }
+                    if (!el) {
+                      const roots = Array.from(document.querySelectorAll(
+                        'table.tb_list tbody tr, table.g_blue_table tbody tr,'
+                        + ' li, article, .tr_overlay, td.block_item, .block_item'
+                      ));
+                      for (const root of roots) {
+                        const html = root.innerHTML || '';
+                        const chk = root.querySelector('input[name="check[]"]');
+                        const idOk = (chk && String(chk.value || '') === tradeId)
+                          || html.includes(tradeId);
+                        if (!idOk) continue;
+                        el = Array.from(root.querySelectorAll(
+                          'button, a, span, div'
+                        )).find((x) => hasId(x) || isUnhideText(x)
+                          || (x.getAttribute('onclick') || '').includes('showSelect'));
+                        if (el) break;
+                        const tr = root.closest('tr') || root.parentElement;
+                        if (tr && tr !== root) {
+                          el = Array.from(tr.querySelectorAll('button, a'))
+                            .find((x) => hasId(x) || isUnhideText(x)
+                              || (x.getAttribute('onclick') || '').includes('showSelect'));
+                          if (el) break;
+                        }
+                      }
+                    }
+                  } else if (process === 'hideSelect') {
+                    el = Array.from(document.querySelectorAll('a.list_icon.hide'))
+                      .find(hasId);
+                  } else if (process === 'deleteSelect') {
+                    el = Array.from(document.querySelectorAll('a.list_icon.delete'))
+                      .find(hasId);
+                  }
+                  if (!el) return { ok: false, err: 'no-row-btn' };
+                  try {
+                    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+                    // 延迟 click，避免导航同步销毁本 evaluate 上下文
+                    const target = el;
+                    setTimeout(() => { try { target.click(); } catch (e) {} }, 0);
+                    return {
+                      ok: true,
+                      how: process === 'showSelect' ? 'row-해제' : 'row-click',
+                    };
+                  } catch (e) { return { ok: false, err: String(e) }; }
+                }""",
+                {"process": process, "tradeId": tid},
+            )
+        except Exception as exc:
+            from adapters.browser_util import is_execution_context_destroyed
+
+            if is_execution_context_destroyed(exc):
+                # 点击已触发跳转，视为成功
+                hit = {"ok": True, "how": "row-nav"}
+            else:
+                raise
+        if not hit or not hit.get("ok"):
+            return {
+                "ok": False,
+                "how": "",
+                "err": str((hit or {}).get("err") or "row-click-fail"),
+            }
+        try:
+            await self.page.wait_for_load_state(
+                "domcontentloaded", timeout=20000
+            )
+        except Exception as exc:
+            # 部分解除隐藏不整页跳转；超时不直接判失败，交给后续校验
+            if "timeout" not in str(exc).lower():
+                pass
+        await asyncio.sleep(0.45)
+        try:
+            await self._wait_sell_list_ready()
+        except Exception:
+            pass
+        await self._dismiss_blocking_popups()
+        return {"ok": True, "how": str(hit.get("how") or "row-click"), "err": ""}
+
+    async def _post_sell_list_process(
+        self,
+        process: str,
+        trade_id: str | None = None,
+    ) -> dict[str, Any]:
+        """DOM 不可用时直 POST ``sell_regist.php``（沿用浏览器 Cookie）。"""
+        tid = str(trade_id or "").strip()
+        form: dict[str, str] = {"process": process, "trade_id": tid}
+        if tid and process in ("hideSelect", "showSelect", "deleteSelect"):
+            form["check[]"] = tid
+        url = "https://www.itemmania.com/myroom/sell/sell_regist.php"
+        try:
+            resp = await self.page.request.post(
+                url,
+                form=form,
+                timeout=30000,
+                max_redirects=5,
+            )
+            status = int(getattr(resp, "status", 0) or 0)
+            ok = 200 <= status < 400
+            # 回到该单所在页，便于后续校验 숨김
+            try:
+                if tid:
+                    pn = await self._find_sell_list_page_for_order(tid)
+                    await self._goto_sell_list(pn or 1)
+                else:
+                    await self._goto_sell_list(1)
+            except Exception:
+                try:
+                    await self._goto_sell_list(1)
+                except Exception:
+                    pass
+            if not ok:
+                return {
+                    "ok": False,
+                    "how": "",
+                    "err": f"post-http-{status}",
+                }
+            return {"ok": True, "how": f"post:{process}", "err": ""}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "how": "",
+                "err": f"post-fail:{exc}"[:100],
+            }
+
     async def _submit_sell_list_process(
         self,
         process: str,
@@ -787,20 +1198,48 @@ class ItemmaniaSellListMixin:
         payload = {"process": process, "tradeId": str(trade_id or "").strip()}
         await silence_native_dialogs(self.page)
 
-        invoked = await self.page.evaluate(
-            """({ process, tradeId }) => {
-              if (typeof tradeProcess !== 'function')
-                return { ok: false, err: 'no tradeProcess' };
-              try {
-                if (tradeId) tradeProcess(process, tradeId);
-                else tradeProcess(process);
-                return { ok: true, how: 'tradeProcess' };
-              } catch (e) {
-                return { ok: false, err: String(e) };
-              }
-            }""",
-            payload,
-        )
+        # 确保在销售注册列表；改价/行情后常丢 frmList
+        if not await self._page_has_frm_list():
+            try:
+                await self._goto_sell_list(
+                    await self._current_sell_list_page()
+                    if self._is_on_sell_list()
+                    else 1
+                )
+            except Exception:
+                pass
+
+        invoked: dict[str, Any] | None = None
+        try:
+            invoked = await self.page.evaluate(
+                """({ process, tradeId }) => {
+                  if (typeof tradeProcess !== 'function')
+                    return { ok: false, err: 'no tradeProcess' };
+                  // 延迟调用：tradeProcess 会 frm.submit 导航本 evaluate 上下文
+                  const p = process;
+                  const tid = tradeId || '';
+                  setTimeout(() => {
+                    try {
+                      if (p === 'showSelect' && tid) {
+                        tradeProcess(p, tid, '1', '');
+                      } else if (tid) {
+                        tradeProcess(p, tid);
+                      } else {
+                        tradeProcess(p);
+                      }
+                    } catch (e) {}
+                  }, 0);
+                  return { ok: true, how: 'tradeProcess' };
+                }""",
+                payload,
+            )
+        except Exception as exc:
+            from adapters.browser_util import is_execution_context_destroyed
+
+            if is_execution_context_destroyed(exc):
+                invoked = {"ok": True, "how": "tradeProcess-nav"}
+            else:
+                raise
         if invoked and invoked.get("ok"):
             try:
                 await self.page.wait_for_load_state(
@@ -825,7 +1264,10 @@ class ItemmaniaSellListMixin:
                 "err": "",
             }
 
-        ready = await self.page.evaluate(
+        from adapters.browser_util import safe_evaluate
+
+        ready = await safe_evaluate(
+            self.page,
             """({ process, tradeId }) => {
               const frm = document.getElementById('frmList');
               if (!frm) return { ok: false, err: 'frmList missing' };
@@ -849,21 +1291,29 @@ class ItemmaniaSellListMixin:
             payload,
         )
         if not ready or not ready.get("ok"):
-            return {
-                "ok": False,
-                "how": "",
-                "err": str((ready or {}).get("err") or "frmList not ready"),
-            }
+            # 最后手段：不依赖 DOM，直 POST
+            return await self._post_sell_list_process(
+                process, trade_id=str(trade_id or "").strip() or None
+            )
         try:
             async with self.page.expect_navigation(
                 timeout=20000, wait_until="domcontentloaded"
             ):
-                await self.page.evaluate(
-                    """() => {
-                      const frm = document.getElementById('frmList');
-                      if (frm) frm.submit();
-                    }"""
-                )
+                try:
+                    await self.page.evaluate(
+                        """() => {
+                          setTimeout(() => {
+                            const frm = document.getElementById('frmList');
+                            if (frm) frm.submit();
+                          }, 0);
+                          return true;
+                        }"""
+                    )
+                except Exception as exc:
+                    from adapters.browser_util import is_execution_context_destroyed
+
+                    if not is_execution_context_destroyed(exc):
+                        raise
         except Exception as exc:
             if "timeout" in str(exc).lower():
                 return {"ok": False, "how": "", "err": f"nav-timeout:{exc}"[:80]}
@@ -874,6 +1324,97 @@ class ItemmaniaSellListMixin:
             pass
         await self._dismiss_blocking_popups()
         return {"ok": True, "how": f"frmList:{process}", "err": ""}
+
+    async def _submit_single_trade_process(
+        self,
+        process: str,
+        trade_id: str,
+    ) -> dict[str, Any]:
+        """单行 hide/show/delete：翻页定位 → tradeProcess/frmList → 해제 → POST。"""
+        tid = str(trade_id or "").strip()
+        # 显示：先翻到该单所在页，便于点「해제」
+        if process == "showSelect" and tid:
+            try:
+                pn = await self._find_sell_list_page_for_order(tid)
+                if pn:
+                    await self._ensure_on_sell_list(pn)
+                elif not await self._page_has_frm_list():
+                    await self._goto_sell_list(1)
+            except Exception:
+                try:
+                    await self._goto_sell_list(1)
+                except Exception:
+                    pass
+
+        res = await self._submit_sell_list_process(process, trade_id)
+        if process == "showSelect" and tid:
+            still = await self._trade_still_hidden(tid)
+            if still is True or (still is None and not res.get("ok")):
+                alt = await self._click_row_trade_action(process, tid)
+                if alt.get("ok"):
+                    still2 = await self._trade_still_hidden(tid)
+                    if still2 is False:
+                        return {
+                            "ok": True,
+                            "how": str(alt.get("how") or "row-해제"),
+                            "err": "",
+                        }
+                    if still2 is None:
+                        # 点后找不到行了，多半已解除并刷新
+                        return {
+                            "ok": True,
+                            "how": str(alt.get("how") or "row-해제"),
+                            "err": "",
+                        }
+                    # 仍隐藏 → POST 兜底
+                    posted = await self._post_sell_list_process(process, tid)
+                    if posted.get("ok"):
+                        still3 = await self._trade_still_hidden(tid)
+                        if still3 is not True:
+                            return {
+                                "ok": True,
+                                "how": "post:showSelect",
+                                "err": "",
+                            }
+                    return {
+                        "ok": False,
+                        "how": str(alt.get("how") or ""),
+                        "err": "still-hidden-after-해제",
+                    }
+                # 点不到按钮：若 DOM 失败则直 POST
+                if not res.get("ok") or "frmList missing" in str(
+                    res.get("err") or ""
+                ):
+                    posted = await self._post_sell_list_process(process, tid)
+                    if posted.get("ok"):
+                        still_p = await self._trade_still_hidden(tid)
+                        if still_p is not True:
+                            return posted
+                err = str(res.get("err") or "")
+                if alt.get("err"):
+                    err = (err + ";" if err else "") + str(alt.get("err"))
+                return {
+                    "ok": False,
+                    "how": "",
+                    "err": err or "showSelect-fail",
+                }
+            if still is False:
+                return {
+                    "ok": True,
+                    "how": str(res.get("how") or process),
+                    "err": "",
+                }
+
+        if res.get("ok"):
+            return res
+        if process in ("hideSelect", "showSelect", "deleteSelect"):
+            alt = await self._click_row_trade_action(process, trade_id)
+            if alt.get("ok"):
+                return alt
+            posted = await self._post_sell_list_process(process, tid)
+            if posted.get("ok"):
+                return posted
+        return res
 
     async def _run_page_visibility(self, *, hide: bool) -> dict[str, Any]:
         """对本页执行一次隐藏/显示（frmList 优先，失败再点按钮）。"""
@@ -924,20 +1465,38 @@ class ItemmaniaSellListMixin:
             how = process
             for oid in ids:
                 try:
-                    await self._ensure_on_sell_list(1)
+                    # 显示单条：由 _submit_single_trade_process 定位页码
+                    if process != "showSelect":
+                        await self._ensure_on_sell_list(1)
                     await silence_native_dialogs(self.page)
                 except Exception as exc:
                     errors.append(str(exc)[:80])
                     break
-                res = await self._submit_sell_list_process(process, oid)
+                res = await self._submit_single_trade_process(process, oid)
                 if res.get("ok"):
+                    # 显示：再确认一次不再是 숨김상태
+                    if process == "showSelect":
+                        still = await self._trade_still_hidden(oid)
+                        if still is True:
+                            # 再试一次行内 해제
+                            alt = await self._click_row_trade_action(
+                                process, oid
+                            )
+                            still2 = await self._trade_still_hidden(oid)
+                            if still2 is True:
+                                errors.append(f"{oid}:still-hidden")
+                                continue
+                            if alt.get("ok"):
+                                how = str(alt.get("how") or process)
+                            clicked.append(oid)
+                            continue
                     clicked.append(oid)
                     how = str(res.get("how") or process)
                 else:
                     errors.append(f"{oid}:{res.get('err') or 'fail'}"[:80])
             return await _finish(
                 {
-                    "ok": bool(clicked),
+                    "ok": bool(clicked) and not errors,
                     "hide": hide,
                     "clicked": clicked,
                     "skipped": errors,
@@ -1123,7 +1682,7 @@ class ItemmaniaSellListMixin:
                 except Exception as exc:
                     errors.append(str(exc)[:80])
                     break
-                res = await self._submit_sell_list_process("deleteSelect", oid)
+                res = await self._submit_single_trade_process("deleteSelect", oid)
                 if res.get("ok"):
                     clicked.append(oid)
                     how = str(res.get("how") or how)

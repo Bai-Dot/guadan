@@ -1,4 +1,4 @@
-﻿"""Tests for DD373 compare builder + server matching."""
+"""Tests for DD373 compare builder + server matching."""
 
 import sys
 from pathlib import Path
@@ -17,8 +17,8 @@ from core.compare import (
 
 def test_dd373_job_map():
     assert dd373_job_id_for_label("塔2") == "dd373-ta2"
-    assert dd373_job_id_for_label("天堂经典") == "dd373-lineage"
-    assert dd373_job_id_for_label("sol") == "dd373-sol"
+    assert dd373_job_id_for_label("天堂经典") is None
+    assert dd373_job_id_for_label("sol") is None
 
 
 def test_normalize_server_key():
@@ -259,31 +259,6 @@ def test_build_compare_chinese_only_dd373():
     assert c["buy_price"] == 0.05
 
 
-def test_build_compare_sol_enchant():
-    platform = [
-        {"unit_price": 500, "quantity": "1000", "server": "칼테온2"},
-        {"unit_price": 600, "quantity": "2000", "server": "린델3"},
-    ]
-    dd373 = [
-        {
-            "server": "칼테온（卡尔特昂）/칼테온（卡尔特昂）2",
-            "raw": {"unit_per_wan": "0.0476", "ratio_per_yuan": "21"},
-        },
-        {
-            "server": "린델（林德尔）/린델（林德尔）3",
-            "raw": {"unit_per_wan": "0.04", "ratio_per_yuan": "25"},
-        },
-    ]
-    c = build_compare(platform, dd373, label="sol", platform="itembay")
-    assert c["match_mode"] == "server"
-    assert set(c["matched_servers"]) == {"칼테온2", "린델3"}
-    assert c["best_server"] == "칼테온2"
-    # 非塔2：DD373 取最低价
-    assert c["buy_price"] == 0.04
-    assert c["buy_rank"] == 1
-    assert c["sell_rank"] == 1
-
-
 def test_build_compare_fallback():
     platform = [{"unit_price": 910, "quantity": "1억", "server": "시엘[천족]"}]
     dd373 = [
@@ -312,6 +287,5 @@ if __name__ == "__main__":
     test_build_compare_ta2_qty_filter()
     test_build_compare_dd373_cumulative()
     test_build_compare_chinese_only_dd373()
-    test_build_compare_sol_enchant()
     test_build_compare_fallback()
     print("compare tests passed")

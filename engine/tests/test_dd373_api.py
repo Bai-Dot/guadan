@@ -20,6 +20,7 @@ def test_shop_row_to_listing_fields():
     f = shop_row_to_listing_fields(row, server="시엘希埃爾 天1", label="塔2")
     assert f["quantity"] == "10000万"
     assert f["raw"]["unit_per_wan"] == 0.0244
+    assert f["raw"]["stock"] == 1
     assert listing_quantity(
         {"quantity": f["quantity"], "title": f["title"], "raw": f["raw"]},
         platform="dd373",
@@ -28,6 +29,17 @@ def test_shop_row_to_listing_fields():
         {"quantity": f["quantity"], "title": f["title"], "raw": f["raw"]},
         platform="dd373",
     ) >= TA2_MIN_QUANTITY
+    # 库存 2 → 累计数量翻倍
+    f2 = shop_row_to_listing_fields(
+        {**row, "number": "2", "price": "175.0", "singleprice": "0.0175"},
+        server="카이시넬凱西內爾 天4",
+        label="塔2",
+    )
+    assert f2["raw"]["stock"] == 2
+    assert listing_quantity(
+        {"quantity": f2["quantity"], "title": f2["title"], "raw": f2["raw"]},
+        platform="dd373",
+    ) == 200_000_000
 
 
 def test_pick_from_api_shaped_rows():

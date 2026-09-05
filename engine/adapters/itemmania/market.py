@@ -464,7 +464,26 @@ class ItemmaniaMarketMixin:
         """Open sell list → 게임머니 + 服务器 → 낮은가격순 → scrape."""
         await self.ensure_browser(headless=False)
         go = self._normalize_market_url(url, servers)
-        await self.page.goto(go, wait_until="domcontentloaded", timeout=60000)
+        last: BaseException | None = None
+        for attempt in range(3):
+            try:
+                await self.page.goto(
+                    go,
+                    wait_until="domcontentloaded",
+                    timeout=75000 if attempt else 60000,
+                )
+                last = None
+                break
+            except Exception as exc:
+                last = exc
+                is_to = getattr(self, "_is_nav_timeout", None)
+                if attempt + 1 >= 3 or not (
+                    is_to(exc) if callable(is_to) else "timeout" in str(exc).lower()
+                ):
+                    raise
+                await asyncio.sleep(1.5 * (attempt + 1))
+        if last is not None:
+            raise last
         await asyncio.sleep(0.6 if servers else 1.2)
         await self._apply_market_filters()
         if servers:

@@ -1,32 +1,17 @@
 import React from "react";
-import { GAME_PRESETS } from "./constants/presets";
 import { useEngine } from "./hooks/useEngine";
-import MarketPage from "./components/MarketPage";
 import ListingPage from "./components/ListingPage";
 import AutoListPage from "./components/AutoListPage";
 
 export default function App() {
   const ctx = useEngine();
-  const {
-    tab,
-    setTab,
-    connected,
-    setActivePlatform,
-    setActiveJobId,
-    setMonitorUrl,
-  } = ctx;
+  const { tab, setTab, connected, setActivePlatform } = ctx;
 
   return (
     <div className="app">
       <header className="app-nav">
         <div className="brand">挂单助手</div>
         <nav className="tabs">
-          <button
-            className={tab === "market" ? "active" : ""}
-            onClick={() => setTab("market")}
-          >
-            市场行情
-          </button>
           <button
             className={tab === "listing" ? "active" : ""}
             onClick={() => setTab("listing")}
@@ -38,11 +23,6 @@ export default function App() {
             onClick={() => {
               setTab("auto_list");
               setActivePlatform("itemmania");
-              const first = GAME_PRESETS.itemmania?.[0];
-              if (first) {
-                setActiveJobId(first.id);
-                setMonitorUrl(first.url);
-              }
             }}
           >
             自动上架
@@ -56,13 +36,11 @@ export default function App() {
         </div>
       </header>
 
-      {tab === "market" ? (
-        <MarketPage {...ctx} />
-      ) : tab === "listing" ? (
-        <ListingPage {...ctx} />
-      ) : (
+      {tab === "auto_list" ? (
         <AutoListPage {...ctx} />
+      ) : (
+        <ListingPage {...ctx} />
       )}
-            </div>
+    </div>
   );
 }

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -18,18 +20,18 @@ from core.market_align import faction_region_for_server, is_world_exchange_serve
 GAME_API = "https://game.dd373.com"
 GOODS_API = "https://goods.dd373.com/Api/Goods/UserCenter/ApiGetShopList"
 
+# 网络抖动（SSL handshake / 10054 / read timeout）时重试
+_HTTP_RETRIES = 3
+_HTTP_BACKOFF_SEC = (1.5, 3.0, 5.0)
+
 # URL slug / Identify → 游戏
 GAME_IDENTIFY: dict[str, str] = {
     "塔2": "r0f5te",
-    "天堂经典": "q0kacj",
-    "sol": "a9bc2a",
 }
 
 # 比例类商品类型名（GameGoodsType.Name）
 SHOP_TYPE_NAME: dict[str, str] = {
     "塔2": "基纳",
-    "天堂经典": "游戏币",
-    "sol": "钻石",
 }
 
 # 韩服游戏区名
@@ -40,7 +42,25 @@ REGION_BY_FACTION: dict[str, str] = {
 }
 
 
-def _http_get_json(url: str, timeout: float = 25.0) -> dict[str, Any]:
+def _is_transient_http_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, urllib.error.URLError, OSError)):
+        return True
+    msg = str(exc).lower()
+    needles = (
+        "timed out",
+        "timeout",
+        "10054",
+        "10060",
+        "handshake",
+        "connection reset",
+        "forcibly closed",
+        "temporarily unavailable",
+        "broken pipe",
+    )
+    return any(n in msg for n in needles)
+
+
+def _http_get_json(url: str, timeout: float = 35.0) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         headers={
@@ -49,11 +69,21 @@ def _http_get_json(url: str, timeout: float = 25.0) -> dict[str, Any]:
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last: BaseException | None = None
+    for attempt in range(_HTTP_RETRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 — 网络层统一重试
+            last = exc
+            if attempt + 1 >= _HTTP_RETRIES or not _is_transient_http_error(exc):
+                raise
+            time.sleep(_HTTP_BACKOFF_SEC[min(attempt, len(_HTTP_BACKOFF_SEC) - 1)])
+    assert last is not None
+    raise last
 
 
-async def http_get_json(url: str, timeout: float = 25.0) -> dict[str, Any]:
+async def http_get_json(url: str, timeout: float = 35.0) -> dict[str, Any]:
     return await asyncio.to_thread(_http_get_json, url, timeout)
 
 
@@ -83,11 +113,7 @@ class Dd373ApiClient:
         if not identify:
             return None
         # keyword 对中文更稳；再用 Identify 精确匹配
-        keywords = {
-            "塔2": "永恒之塔2",
-            "天堂经典": "天堂:经典版",
-            "sol": "SOL:enchant",
-        }
+        keywords = {"塔2": "永恒之塔2"}
         kw = keywords.get(label, label)
         url = f"{GAME_API}/api/game/list?keyword={urllib.parse.quote(kw)}"
         data = _ok_data(await http_get_json(url))
@@ -155,23 +181,6 @@ class Dd373ApiClient:
             )
             if hit:
                 return hit
-        if label == "天堂经典":
-            return next(
-                (r for r in regions if (r.get("Name") or "") == "韩服"),
-                None,
-            )
-        if label == "sol":
-            # sol：一级「游戏区」即服组（칼테온…），按挂单服名匹配
-            if server:
-                key = normalize_server_key(server)
-                for r in regions:
-                    if normalize_server_key(str(r.get("Name") or "")) == key:
-                        return r
-                    # 칼테온2 → 칼테온
-                    rn = normalize_server_key(str(r.get("Name") or ""))
-                    if key and rn and (key.startswith(rn) or rn.startswith(key)):
-                        return r
-            return regions[0] if regions else None
         fac = faction_region_for_server(server or "") if server else None
         if fac:
             hit = next((r for r in regions if (r.get("Name") or "") == fac), None)
@@ -223,71 +232,28 @@ class Dd373ApiClient:
 
         hang = list(servers or [])
         if not hang:
-            # 无挂单服：拉全部韩服区下全部服
-            if label == "sol":
-                for reg in regions:
-                    kids = await self.list_servers(str(reg["Id"]))
-                    for s in kids:
-                        add(f"{reg['Id']}_{s['Id']}", str(s.get("Name") or ""))
-            elif label == "天堂经典":
-                reg = self._pick_region(regions, label=label, region_name="韩服")
-                if reg:
-                    for s in await self.list_servers(str(reg["Id"])):
-                        add(f"{reg['Id']}_{s['Id']}", str(s.get("Name") or ""))
-            else:
-                for rname in ("天族（韩服）", "魔族（韩服）"):
-                    reg = self._pick_region(regions, label=label, region_name=rname)
-                    if not reg:
-                        continue
-                    for s in await self.list_servers(str(reg["Id"])):
-                        add(f"{reg['Id']}_{s['Id']}", str(s.get("Name") or ""))
+            for rname in ("天族（韩服）", "魔族（韩服）"):
+                reg = self._pick_region(regions, label=label, region_name=rname)
+                if not reg:
+                    continue
+                for s in await self.list_servers(str(reg["Id"])):
+                    add(f"{reg['Id']}_{s['Id']}", str(s.get("Name") or ""))
             return out
 
-        # 按阵营分组
         groups: dict[str, list[str]] = {}
         for s in hang:
-            if label == "天堂经典":
-                fac = "韩服"
-            elif label == "sol":
-                fac = "sol"
-            else:
-                fac = faction_region_for_server(s) or "_any"
+            fac = faction_region_for_server(s) or "_any"
             groups.setdefault(fac, []).append(s)
 
         for fac, servs in groups.items():
             world_only = all(is_world_exchange_server(x) for x in servs)
             concrete = [x for x in servs if not is_world_exchange_server(x)]
 
-            if label == "sol":
-                for s in concrete or servs:
-                    reg = self._pick_region(regions, label=label, server=s)
-                    if not reg:
-                        continue
-                    kids = await self.list_servers(str(reg["Id"]))
-                    hit = self._pick_server(kids, s)
-                    if hit:
-                        add(
-                            f"{reg['Id']}_{hit['Id']}",
-                            str(hit.get("Name") or s),
-                        )
-                    elif kids:
-                        # 服组下全部频道
-                        for k in kids:
-                            add(
-                                f"{reg['Id']}_{k['Id']}",
-                                str(k.get("Name") or ""),
-                            )
-                continue
-
             region_names: list[str]
             if fac in ("天族（韩服）", "魔族（韩服）", "韩服"):
                 region_names = [fac]
             elif fac == "_any":
-                region_names = (
-                    ["韩服"]
-                    if label == "天堂经典"
-                    else ["天族（韩服）", "魔族（韩服）"]
-                )
+                region_names = ["天族（韩服）", "魔族（韩服）"]
             else:
                 region_names = [fac]
 
@@ -373,6 +339,7 @@ def shop_row_to_listing_fields(
     unit_per_wan = single
     unit_price = int(round(single * 10_000)) if single > 0 else 0
     shopno = str(row.get("shopno") or "")
+    stock = max(1, number)
     return {
         "title": title,
         "seller": "-",
@@ -387,16 +354,18 @@ def shop_row_to_listing_fields(
         "raw": {
             "shopno": shopno,
             "trade": row.get("trade"),
-            "number": number,
+            "number": stock,
+            "stock": stock,
             "unit": unit_name,
             "amount": amount,
             "singleprice": single,
             "price": price,
             "unit_per_wan": unit_per_wan,
             "qty_abs": qty_abs,
+            "qty_abs_total": qty_abs * stock,
             "game_label": label,
             "source": "ApiGetShopList",
-            "full_text": title,
+            "full_text": f"{title} 库存：{stock}",
         },
     }
 

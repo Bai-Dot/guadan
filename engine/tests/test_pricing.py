@@ -112,69 +112,6 @@ def test_ta2_dd373_kr_pick():
             "quantity": "1억",
         },
     ]
-    # 不比价：Bay / Mania 均只用 DD373 反算 → 5870
-    d = decide_price(
-        listings,
-        my_name="ME",
-        undercut=5,
-        dry_run=True,
-        live_trade=False,
-        dd373_unit=0.0244,
-        fx_rate=0.00456,
-        label="塔2",
-        platform="itembay",
-        require_above_dd373=False,
-    )
-    assert d.action == "dry_run"
-    assert d.target == 5870
-
-    d_m = decide_price(
-        listings,
-        my_name="ME",
-        dry_run=True,
-        dd373_unit=0.0244,
-        fx_rate=0.00456,
-        label="塔2",
-        platform="itemmania",
-        require_above_dd373=False,
-    )
-    # Mania 目标价与 Bay 同为 DD373 反算口径
-    assert d_m.target == 5870
-
-    # 不比价时行情高低不影响目标价
-    low_market = [
-        {"seller": "A", "unit_price": 5000, "total_price": 5000, "quantity": "100만", "server": "시엘"},
-        {"seller": "B", "unit_price": 5200, "total_price": 5200, "quantity": "5000만", "server": "시엘"},
-        {"seller": "C", "unit_price": 5500, "total_price": 5500, "quantity": "8000만", "server": "시엘"},
-        {"seller": "ME", "unit_price": 6000, "total_price": 6000, "quantity": "1억", "server": "시엘"},
-    ]
-    d_low = decide_price(
-        low_market,
-        my_name="ME",
-        dry_run=True,
-        dd373_unit=0.0244,
-        fx_rate=0.00456,
-        label="塔2",
-        platform="itemmania",
-        require_above_dd373=False,
-    )
-    assert d_low.target == 5870
-
-    # 不比价：即使韩站行情换算低于 DD373，仍按公式改价
-    d2 = decide_price(
-        listings,
-        my_name="ME",
-        dry_run=True,
-        dd373_unit=0.05,
-        fx_rate=0.00456,
-        label="塔2",
-        platform="itembay",
-        require_above_dd373=False,
-        cum_qty_max=500_000_000,
-    )
-    assert d2.action == "dry_run"
-    assert d2.target == 12030
-
     # 比价：DD373>韩网第4低价 → 用 DD373 单价
     # 第4低=7300；DD373 反算 12030 > 7300 → 选 DD373
     d2_ok = decide_price(
@@ -249,21 +186,6 @@ def test_ta2_dd373_kr_pick():
     assert d2f.target == 7290
     assert "选韩网" in d2f.reason
 
-    # 不比价：无韩站行情也可改价
-    d3 = decide_price(
-        [],
-        my_name="ME",
-        dry_run=True,
-        hang_mode=True,
-        dd373_unit=0.0244,
-        fx_rate=0.00456,
-        label="塔2",
-        platform="itembay",
-        require_above_dd373=False,
-    )
-    assert d3.action == "dry_run"
-    assert d3.target == 5870
-
     # 比价：无韩站行情不可改价
     d3b = decide_price(
         [],
@@ -279,42 +201,7 @@ def test_ta2_dd373_kr_pick():
         kr_compare_rank=4,
     )
     assert d3b.action == "skip"
-    assert "需韩站比价" in d3b.reason
-
-    d3m = decide_price(
-        [],
-        my_name="ME",
-        dry_run=True,
-        hang_mode=True,
-        dd373_unit=0.0244,
-        fx_rate=0.00456,
-        label="塔2",
-        platform="itemmania",
-        require_above_dd373=False,
-    )
-    assert d3m.target == 5870
-
-
-def test_non_ta2_above_dd373_gate():
-    """其它游戏：行情首价须 > DD373 才改价。"""
-    listings = [
-        {"seller": "A", "unit_price": 7000, "total_price": 7000},
-        {"seller": "B", "unit_price": 7100, "total_price": 7100},
-        {"seller": "ME", "unit_price": 7200, "total_price": 7200},
-    ]
-    # 7000 × 0.00456 × 0.912 / 1000 ≈ 0.0291 < 0.05 → 跳过
-    d = decide_price(
-        listings,
-        my_name="ME",
-        dry_run=True,
-        dd373_unit=0.05,
-        fx_rate=0.00456,
-        label="天堂经典",
-        platform="itembay",
-        require_above_dd373=True,
-    )
-    assert d.action == "skip"
-    assert "未高于 DD373" in d.reason
+    assert "韩站比价" in d3b.reason
 
 
 def test_ta2_pick_vs_kr():
@@ -348,21 +235,6 @@ def test_ta2_pick_vs_kr():
     assert tgt4 == 2990
     assert "DD换算350<400" in how4
     assert "选DD373" not in how4
-
-
-def test_ta2_needs_kr_compare():
-    from core.pricing import ta2_needs_kr_compare
-
-    assert ta2_needs_kr_compare(300_000_000) is True
-    assert ta2_needs_kr_compare(500_000_000) is True
-    assert ta2_needs_kr_compare(800_000_000) is True
-    assert ta2_needs_kr_compare(1_000_000_000) is True
-    assert ta2_needs_kr_compare(1_500_000_000) is True
-    assert ta2_needs_kr_compare(1_800_000_000) is True
-    assert ta2_needs_kr_compare(10) is True
-    assert ta2_needs_kr_compare(3) is True
-    assert ta2_needs_kr_compare(5) is True
-    assert ta2_needs_kr_compare(None) is True
 
 
 def test_ta2_unit_from_dd373():
@@ -483,6 +355,31 @@ def test_parse_cn_quantity_yi():
         },
     }
     assert listing_quantity(row, platform="dd373") == yi
+    # 库存 2：10000万 × 2 = 2亿（累计供应量）
+    from core.pricing import listing_stock
+
+    row2 = {
+        "quantity": "10000万",
+        "title": "10000万基纳=175.00元",
+        "raw": {
+            "number": 2,
+            "stock": 2,
+            "full_text": (
+                "10000万基纳=175.00元 库存：2 "
+                "1元=57.1429万基纳 1万基纳=0.0175元"
+            ),
+        },
+    }
+    assert listing_stock(row2) == 2
+    assert listing_quantity(row2, platform="dd373") == 2 * yi
+    # 仅文案有库存、无 raw.number
+    row3 = {
+        "title": "10000万基纳=175.00元",
+        "quantity": "10000万",
+        "raw": {"full_text": "商品类型：基纳 | 库存：3 | 信用等级"},
+    }
+    assert listing_stock(row3) == 3
+    assert listing_quantity(row3, platform="dd373") == 3 * yi
 
 
 def test_summary():
@@ -629,6 +526,9 @@ def test_fill_title_qty_interval():
     from core.pricing import (
         extract_title_qty_interval,
         fill_title_qty_interval,
+        is_fixed_qty_order,
+        is_unit_price_order,
+        hang_unit_from_order,
         parse_kr_qty_abs,
         qty_has_range,
         qty_range_abs,
@@ -710,6 +610,51 @@ def test_fill_title_qty_interval():
         resolve_qty_from_title("1억~10억", "안전저렴키나~1억~5억~200%안전거래")
         == "1억~10억"
     )
+    # [수량 : 5억] + 标题 ~1억~5억~ → 仍是区间单价单（거래중 显示已购数量）
+    assert not is_fixed_qty_order(
+        {
+            "quantity": "5억",
+            "title": "~1억~5억~수동키나전문",
+            "raw": {"card_text": "[수량 : 5억] 50,000원"},
+        }
+    )
+    assert is_unit_price_order(
+        {
+            "quantity": "5억",
+            "title": "~1억~5억~수동키나전문",
+            "raw": {"card_text": "[수량 : 5억] 1,000만당 3,820원"},
+        }
+    )
+    # 真·固定数量总价：标题无区间
+    assert is_fixed_qty_order(
+        {
+            "quantity": "5억",
+            "title": "수동키나전문즉시",
+            "raw": {"card_text": "[수량 : 5억] 50,000원"},
+        }
+    )
+    # 交易中区间单：50,000 是成交额，不能 total÷5억 当单价
+    assert hang_unit_from_order(
+        {
+            "quantity": "5억",
+            "unit_price": 50000,
+            "total_price": 50000,
+            "title": "~1억~5억~수동키나",
+            "status": "거래중",
+            "raw": {"card_text": "[수량 : 5억] 50,000원"},
+        },
+        platform="itemmania",
+    ) is None
+    assert hang_unit_from_order(
+        {
+            "quantity": "1억~5억",
+            "unit_price": 3820,
+            "total_price": 3820,
+            "title": "~1억~5억~수동키나",
+            "raw": {"card_text": "[1억~5억] 1,000만당 3,820원"},
+        },
+        platform="itemmania",
+    ) == 3820
 
 
 def test_exclude_titles_skips_for_fourth():
@@ -770,9 +715,7 @@ if __name__ == "__main__":
     test_already_at_target()
     test_single_competitor()
     test_ta2_dd373_kr_pick()
-    test_non_ta2_above_dd373_gate()
     test_ta2_pick_vs_kr()
-    test_ta2_needs_kr_compare()
     test_ta2_unit_from_dd373()
     test_pick_dd373_unit_server()
     test_pick_dd373_world_all()

@@ -21,8 +21,8 @@ class MockAdapter(PlatformAdapter):
         self._my_price = 100
         self._order_id = f"{platform}-order-1"
 
-    async def ensure_browser(self, headless: bool = False) -> None:
-        return None
+    async def ensure_browser(self, headless: bool = False, **kwargs: Any) -> bool:
+        return True
 
     async def login(self, username: str = "", password: str = "") -> dict[str, Any]:
         await asyncio.sleep(0.3)
@@ -34,7 +34,7 @@ class MockAdapter(PlatformAdapter):
             "profile_path": "",
         }
 
-    async def check_status(self) -> dict[str, Any]:
+    async def check_status(self, navigate: bool = False, launch_browser: bool = False):
         return {
             "logged_in": self._logged_in,
             "username": f"demo_{self.platform}",

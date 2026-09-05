@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EngineClient } from "../lib/engineClient";
-import { GAME_PRESETS, serversForLabel } from "../constants/presets";
+import {
+  PLATFORM_JOBS,
+  TA2_GAME_LABEL,
+  TA2_SERVERS,
+  TA2_HANG_EXCLUDE_TITLES_JOINED,
+} from "../constants/presets";
 import {
   TA2_CUM_QTY_MAX_DEFAULT,
   TA2_KR_MIN_UNIT_100MAN_DEFAULT,
@@ -9,12 +14,10 @@ import {
   normalizeKrCompareRank,
 } from "../lib/ta2Qty";
 import { formatQtyRange } from "../lib/qty";
-import { fmt, fmtUnit, presetLabel } from "../lib/format";
 
 export function useEngine() {
   const clientRef = useRef(null);
-  const activeJobIdRef = useRef("itembay-poe1");
-  const [tab, setTab] = useState("market"); // market | listing | auto_list
+  const [tab, setTab] = useState("listing"); // listing | auto_list
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [logs, setLogs] = useState([]);
@@ -35,25 +38,16 @@ export function useEngine() {
     itemmania: [],
     dd373: [],
   });
-  const [activePlatform, setActivePlatform] = useState("itembay");
-  const [activeJobId, setActiveJobId] = useState("itembay-poe1");
-  activeJobIdRef.current = activeJobId;
-  const [listings, setListings] = useState([]);
-  const [summary, setSummary] = useState({});
-  const [decision, setDecision] = useState(null);
-  const [monitorUrl, setMonitorUrl] = useState(
-    "https://www.itembay.com/item/sell/game-3603"
-  );
+  const [activePlatform, setActivePlatform] = useState("itemmania");
+  const activeJobId = PLATFORM_JOBS[activePlatform]?.id ?? "";
+  const [monitorUrl, setMonitorUrl] = useState(PLATFORM_JOBS.itemmania.url);
   const [priceFloor, setPriceFloor] = useState("");
   const [priceCeiling, setPriceCeiling] = useState("");
-  const [filterSellers, setFilterSellers] = useState("");
   const [excludeTitles, setExcludeTitles] = useState("");
   const [myName, setMyName] = useState("");
   const [dryRun, setDryRun] = useState(false);
   const [liveTrade, setLiveTrade] = useState(false);
   const startLockRef = useRef(false);
-  const [compare, setCompare] = useState(null);
-  const [markets, setMarkets] = useState({});
   const [fxRates, setFxRates] = useState({ itembay: "", itemmania: "" });
   const fxSaveTimer = useRef(null);
   const [selectedOrders, setSelectedOrders] = useState({
@@ -83,6 +77,8 @@ export function useEngine() {
   const [krCompareRank, setKrCompareRank] = useState("");
   const [autoListRunning, setAutoListRunning] = useState(false);
   const [autoListResumeServers, setAutoListResumeServers] = useState([]);
+  const [visibilityBusy, setVisibilityBusy] = useState(false);
+  const [browserBusy, setBrowserBusy] = useState(false);
   const [orderUnitPrices, setOrderUnitPrices] = useState({
     itembay: {},
     itemmania: {},
@@ -164,14 +160,8 @@ export function useEngine() {
     [jobs, activeJobId]
   );
 
-  const serverLabel = useMemo(() => {
-    return presetLabel(activePlatform, activeJobId, activeJob?.label);
-  }, [activePlatform, activeJobId, activeJob]);
-
-  const listServerOptions = useMemo(
-    () => serversForLabel(serverLabel || "塔2"),
-    [serverLabel]
-  );
+  const serverLabel = TA2_GAME_LABEL;
+  const listServerOptions = TA2_SERVERS;
 
   useEffect(() => {
     setListServers((prev) => {
@@ -192,21 +182,6 @@ export function useEngine() {
     setListServers(names);
     setListQuotes([]);
   };
-
-  const lowestPriceLabel = useMemo(() => {
-    if (activePlatform !== "dd373") return fmt(summary.sell_price);
-    if (!listings.length) return "-";
-    const sorted = [...listings].sort((a, b) => {
-      const ua =
-        parseFloat(a.raw?.unit_per_wan) ||
-        (a.unit_price ? a.unit_price / 10000 : Infinity);
-      const ub =
-        parseFloat(b.raw?.unit_per_wan) ||
-        (b.unit_price ? b.unit_price / 10000 : Infinity);
-      return ua - ub;
-    });
-    return fmtUnit(sorted[0], "dd373");
-  }, [activePlatform, summary.sell_price, listings]);
 
   const applyState = useCallback((state) => {
     if (!state) return;
@@ -292,30 +267,7 @@ export function useEngine() {
     if (state.accounts) setAccounts(state.accounts);
     if (state.platform_status) setPlatformStatus(state.platform_status);
     if (state.orders) setOrders(state.orders);
-    if (state.markets) {
-      setMarkets(state.markets);
-      const m = state.markets[activeJobIdRef.current];
-      if (m) {
-        setListings(m.listings || []);
-        setSummary(m.summary || {});
-        setDecision(m.decision || null);
-      }
-    }
   }, []);
-
-  // When switching game chip, show that job's cached market (or empty)
-  useEffect(() => {
-    const m = markets[activeJobId];
-    if (m) {
-      setListings(m.listings || []);
-      setSummary(m.summary || {});
-      setDecision(m.decision || null);
-    } else {
-      setListings([]);
-      setSummary({});
-      setDecision(null);
-    }
-  }, [activeJobId]); // eslint-disable-line react-hooks/exhaustive-deps — markets read on switch only
 
   useEffect(() => {
     let cancelled = false;
@@ -362,37 +314,6 @@ export function useEngine() {
             return [...prev.slice(-400), entry];
           });
         }
-        if (msg.action === "market.updated") {
-          setMarkets((prev) => ({
-            ...prev,
-            [msg.payload.job_id]: msg.payload,
-          }));
-          if (msg.payload.job_id === activeJobIdRef.current) {
-            setListings(msg.payload.listings || []);
-            setSummary(msg.payload.summary || {});
-            setDecision(msg.payload.decision || null);
-          }
-        }
-        if (msg.action === "compare.updated") {
-          if (
-            msg.payload.source_job_id &&
-            msg.payload.source_job_id !== activeJobIdRef.current
-          ) {
-            return;
-          }
-          setCompare(msg.payload.compare || null);
-          if (msg.payload.dd373_job_id) {
-            setMarkets((prev) => ({
-              ...prev,
-              [msg.payload.dd373_job_id]: {
-                ...(prev[msg.payload.dd373_job_id] || {}),
-                platform: "dd373",
-                job_id: msg.payload.dd373_job_id,
-                listings: msg.payload.dd373_listings || [],
-              },
-            }));
-          }
-        }
         if (msg.action === "orders.updated") {
           setOrders((prev) => ({
             ...prev,
@@ -423,14 +344,6 @@ export function useEngine() {
             },
           }));
         }
-        if (msg.action === "pricing.decision") {
-          if (
-            !msg.payload.job_id ||
-            msg.payload.job_id === activeJobIdRef.current
-          ) {
-            setDecision(msg.payload);
-          }
-        }
       });
       client.connect();
     })();
@@ -446,12 +359,16 @@ export function useEngine() {
   }, [applyState]);
 
   useEffect(() => {
+    const url = PLATFORM_JOBS[activePlatform]?.url;
+    if (url) setMonitorUrl(url);
+  }, [activePlatform]);
+
+  useEffect(() => {
     if (!activeJob) return;
     setMonitorUrl(activeJob.url || "");
     setPriceFloor(activeJob.price_floor ?? "");
     setPriceCeiling(activeJob.price_ceiling ?? "");
-    setFilterSellers(activeJob.filter_sellers || "");
-    setExcludeTitles(activeJob.exclude_titles || "");
+    setExcludeTitles(TA2_HANG_EXCLUDE_TITLES_JOINED);
     setMyName(activeJob.my_name || "");
     setDryRun(!!activeJob.dry_run);
     setLiveTrade(!!activeJob.live_trade);
@@ -467,55 +384,87 @@ export function useEngine() {
     }
   };
 
+  const loginPlatform = async (platform) => {
+    const plat = platform || activePlatform;
+    try {
+      const status = await call("platform.login", { platform: plat });
+      if (status?.logged_in) return;
+      if (status?.cancelled || status?.browser_closed) return;
+      if (status?.fill_failed) {
+        window.alert(
+          status.error ||
+            "已读取账号密码，但页面上没找到登录框（站点改版/加载慢）。请在弹出的浏览器里手动填写，或稍后再点「登录」。"
+        );
+        return;
+      }
+      window.alert(
+        "仍未检测到登录态。若浏览器里已登录成功，请直接点「刷新挂单」；否则在浏览器完成验证码后再点一次「登录」。"
+      );
+    } catch (e) {
+      const msg = String(e?.message || e);
+      window.alert(msg);
+      if (msg.includes("credentials.json")) {
+        window.guadan?.openDataDir?.();
+      }
+    }
+  };
+
+  const openDataDir = () => {
+    window.guadan?.openDataDir?.();
+  };
+
+  /** 不占全局 busy，多窗口可并发点隐藏/显示/删除 */
+  const sendDirect = async (action, payload) => {
+    if (!clientRef.current) {
+      throw new Error("引擎未连接");
+    }
+    return clientRef.current.send(action, payload);
+  };
+
+  /** 强制重启浏览器，不占全局 busy */
+  const startBrowser = async (platform) => {
+    const plat = platform || activePlatform;
+    setBrowserBusy(true);
+    try {
+      await sendDirect("platform.start_browser", {
+        platform: plat,
+        force: false,
+      });
+    } catch (e) {
+      window.alert(String(e?.message || e));
+    } finally {
+      setBrowserBusy(false);
+    }
+  };
+
+  const stopBrowser = async (platform) => {
+    const plat = platform || activePlatform;
+    setBrowserBusy(true);
+    try {
+      await sendDirect("platform.stop_browser", { platform: plat });
+    } catch (e) {
+      window.alert(String(e?.message || e));
+    } finally {
+      setBrowserBusy(false);
+    }
+  };
+
   const buildJobPayload = (overrides = {}) => ({
     id: activeJobId,
     platform: activePlatform,
-    label: presetLabel(activePlatform, activeJobId, activeJob?.label || activeJobId),
+    label: TA2_GAME_LABEL,
     url: monitorUrl,
     price_floor: priceFloor === "" ? null : Number(priceFloor),
     price_ceiling: priceCeiling === "" ? null : Number(priceCeiling),
-    filter_sellers: filterSellers,
-    exclude_titles: excludeTitles,
+    filter_sellers: "",
     my_name: myName,
     interval_sec: Number(settings.default_interval_sec || 60),
     undercut: Number(settings.default_undercut || 0),
     dry_run: dryRun,
     live_trade: liveTrade,
+    exclude_titles: TA2_HANG_EXCLUDE_TITLES_JOINED,
     ...overrides,
   });
-
-  const selectGame = async (platform, preset) => {
-    setActivePlatform(platform);
-    setActiveJobId(preset.id);
-    setMonitorUrl(preset.url);
-    const cached = markets[preset.id];
-    if (cached) {
-      setListings(cached.listings || []);
-      setSummary(cached.summary || {});
-      setDecision(cached.decision || null);
-    } else {
-      setListings([]);
-      setSummary({});
-      setDecision(null);
-    }
-    setCompare(null);
-    await call("monitor.update", {
-      id: preset.id,
-      platform,
-      label: preset.label,
-      url: preset.url,
-      price_floor: priceFloor === "" ? null : Number(priceFloor),
-      price_ceiling: priceCeiling === "" ? null : Number(priceCeiling),
-      filter_sellers: filterSellers,
-      exclude_titles: excludeTitles,
-      my_name: myName,
-      interval_sec: 60,
-      undercut: 0,
-      dry_run: dryRun,
-      live_trade: liveTrade,
-      enabled: false,
-    });
-  };
 
   const startMonitor = async () => {
     if (startLockRef.current) return;
@@ -525,33 +474,26 @@ export function useEngine() {
       const live = !!liveTrade;
       const dry = live ? false : !!dryRun;
       if (live && dryRun) setDryRun(false);
+      const ids = selectedOrdersRef.current[activePlatform] || [];
+      const prices = buildHangUnitPrices(activePlatform, ids);
+      const qtys = buildHangQuantities(activePlatform, ids);
       await call("settings.update", {
         live_trade_enabled: live ? "1" : "0",
         dry_run_enabled: dry ? "1" : "0",
+        [`hang_unit_prices_${activePlatform}`]: JSON.stringify(prices),
+        [`hang_quantities_${activePlatform}`]: JSON.stringify(qtys),
       });
-      if (tab === "listing") {
-        const ids = selectedOrdersRef.current[activePlatform] || [];
-        const prices = buildHangUnitPrices(activePlatform, ids);
-        const qtys = buildHangQuantities(activePlatform, ids);
-        await call("settings.update", {
-          live_trade_enabled: live ? "1" : "0",
-          dry_run_enabled: dry ? "1" : "0",
-          [`hang_unit_prices_${activePlatform}`]: JSON.stringify(prices),
-          [`hang_quantities_${activePlatform}`]: JSON.stringify(qtys),
-        });
-        await call("monitor.start", {
-          mode: "hang",
-          platform: activePlatform,
-          live_trade: live,
-          dry_run: dry,
-          unit_prices: prices,
-          quantities: qtys,
-        });
-        return;
-      }
-      await call("monitor.start", {
-        job: buildJobPayload({ enabled: true, dry_run: dry, live_trade: live }),
+      // start 很快返回；挂单循环在引擎后台跑，勿长时间占 busy
+      await sendDirect("monitor.start", {
+        mode: "hang",
+        platform: activePlatform,
+        live_trade: live,
+        dry_run: dry,
+        unit_prices: prices,
+        quantities: qtys,
       });
+    } catch (e) {
+      window.alert(String(e?.message || e));
     } finally {
       setTimeout(() => {
         startLockRef.current = false;
@@ -560,48 +502,43 @@ export function useEngine() {
   };
 
   const stopMonitor = async () => {
-    if (tab === "listing") {
-      await call("monitor.stop", { mode: "hang", platform: activePlatform });
-      return;
-    }
-    await call("monitor.stop", { job_id: activeJobId });
-  };
-
-  const refreshMonitor = async () => {
-    if (tab === "listing") {
-      const ids = selectedOrdersRef.current[activePlatform] || [];
-      const prices = buildHangUnitPrices(activePlatform, ids);
-      const qtys = buildHangQuantities(activePlatform, ids);
-      await call("settings.update", {
-        live_trade_enabled: liveTrade ? "1" : "0",
-        [`hang_unit_prices_${activePlatform}`]: JSON.stringify(prices),
-        [`hang_quantities_${activePlatform}`]: JSON.stringify(qtys),
-      });
-      await call("monitor.refresh_hang", {
+    // 停止必须随时可点，不能被 busy 挡住
+    try {
+      await sendDirect("monitor.stop", {
+        mode: "hang",
         platform: activePlatform,
-        order_ids: ids,
-        unit_prices: prices,
-        quantities: qtys,
       });
-      return;
+    } catch (e) {
+      window.alert(String(e?.message || e));
     }
-    await call("monitor.update", buildJobPayload());
-    await call("monitor.refresh", { job_id: activeJobId });
   };
 
   const hideOrders = async () => {
-    // Itemmania：逐页 tradeProcess('hideSelectAll')；已在挂单页时不重复整页跳转
-    await call("platform.hide_orders", {
-      platform: activePlatform,
-      order_ids: null,
-    });
+    setVisibilityBusy(true);
+    try {
+      await sendDirect("platform.hide_orders", {
+        platform: activePlatform,
+        order_ids: null,
+      });
+    } catch (e) {
+      window.alert(String(e?.message || e));
+    } finally {
+      setVisibilityBusy(false);
+    }
   };
 
   const showOrders = async () => {
-    await call("platform.show_orders", {
-      platform: activePlatform,
-      order_ids: null,
-    });
+    setVisibilityBusy(true);
+    try {
+      await sendDirect("platform.show_orders", {
+        platform: activePlatform,
+        order_ids: null,
+      });
+    } catch (e) {
+      window.alert(String(e?.message || e));
+    } finally {
+      setVisibilityBusy(false);
+    }
   };
 
   const deleteOrders = async () => {
@@ -616,10 +553,17 @@ export function useEngine() {
     ) {
       return;
     }
-    await call("platform.delete_orders", {
-      platform: "itemmania",
-      order_ids: null,
-    });
+    setVisibilityBusy(true);
+    try {
+      await sendDirect("platform.delete_orders", {
+        platform: "itemmania",
+        order_ids: null,
+      });
+    } catch (e) {
+      window.alert(String(e?.message || e));
+    } finally {
+      setVisibilityBusy(false);
+    }
   };
 
   /** 一键修改：一单一单显示→算价→改价（勾选优先；自动开实盘） */
@@ -629,19 +573,24 @@ export function useEngine() {
     const ids = selectedOrdersRef.current[activePlatform] || [];
     const prices = buildHangUnitPrices(activePlatform, ids);
     const qtys = buildHangQuantities(activePlatform, ids);
+    // 短设置可用 call；长任务不走 call，避免 busy 锁死整页（像「未响应」）
     await call("settings.update", {
       live_trade_enabled: "1",
       dry_run_enabled: "0",
       [`hang_unit_prices_${activePlatform}`]: JSON.stringify(prices),
       [`hang_quantities_${activePlatform}`]: JSON.stringify(qtys),
     });
-    await call("monitor.refresh_hang", {
-      platform: activePlatform,
-      order_ids: ids,
-      unit_prices: prices,
-      quantities: qtys,
-    });
-    await call("platform.refresh_orders", { platform: activePlatform });
+    try {
+      await sendDirect("monitor.refresh_hang", {
+        platform: activePlatform,
+        order_ids: ids,
+        unit_prices: prices,
+        quantities: qtys,
+      });
+      await sendDirect("platform.refresh_orders", { platform: activePlatform });
+    } catch (e) {
+      window.alert(String(e?.message || e));
+    }
   };
 
   const runAutoList = async (serversOverride = null) => {
@@ -679,8 +628,8 @@ export function useEngine() {
     setListMsg(
       (isContinue ? "继续" : "") +
         (liveTrade && !dryRun
-          ? `实盘：逐服算价上架（${targets.length}）…`
-          : `Dry-run：逐服算价试填（${targets.length}）…`)
+          ? `实盘：挂单同源算价上架（${targets.length}）…`
+          : `Dry-run：挂单同源算价试填（${targets.length}）…`)
     );
     setAutoListRunning(true);
     try {
@@ -820,8 +769,9 @@ export function useEngine() {
     setTab,
     connected,
     busy,
+    visibilityBusy,
+    browserBusy,
     logs,
-    jobs,
     settings,
     accounts,
     platformStatus,
@@ -829,18 +779,12 @@ export function useEngine() {
     activePlatform,
     setActivePlatform,
     activeJobId,
-    setActiveJobId,
-    listings,
-    summary,
-    decision,
     monitorUrl,
     setMonitorUrl,
     priceFloor,
     setPriceFloor,
     priceCeiling,
     setPriceCeiling,
-    filterSellers,
-    setFilterSellers,
     excludeTitles,
     setExcludeTitles,
     myName,
@@ -849,8 +793,6 @@ export function useEngine() {
     setDryRun,
     liveTrade,
     setLiveTrade,
-    compare,
-    markets,
     fxRates,
     setFxRates,
     fxSaveTimer,
@@ -884,13 +826,14 @@ export function useEngine() {
     activeJob,
     serverLabel,
     listServerOptions,
-    lowestPriceLabel,
     call,
+    loginPlatform,
+    openDataDir,
+    startBrowser,
+    stopBrowser,
     buildJobPayload,
-    selectGame,
     startMonitor,
     stopMonitor,
-    refreshMonitor,
     applyFilters,
     hideOrders,
     showOrders,

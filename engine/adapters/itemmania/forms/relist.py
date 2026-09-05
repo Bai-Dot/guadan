@@ -167,6 +167,8 @@ class RelistMixin:
 
         from core.market_align import label_from_order
         from core.pricing import (
+            extract_title_qty_interval,
+            is_fixed_qty_order,
             is_unit_price_order,
             mania_round_price,
             mania_trade_unit_abs,
@@ -185,7 +187,9 @@ class RelistMixin:
         # 有区间 → 写单价；无区间 → 写总价
         # 列表侧判定优先；页面误检不得把「明确总价单」改成单价
         use_unit = is_unit_price_order(data)
-        if qty_has_range(qty_text):
+        if is_fixed_qty_order(data):
+            use_unit = False
+        elif qty_has_range(qty_text):
             use_unit = True
         raw_mode = str(
             (data.get("raw") or {}).get("price_mode")
@@ -244,6 +248,10 @@ class RelistMixin:
         except Exception:
             pass
 
+        # 标题 ~1억~5억~ → 一律写单价字段（#user_division_price）
+        if extract_title_qty_interval(str(data.get("title") or "")):
+            use_unit = True
+
         unit = max(1, int(unit_price))  # 调度层传入：원/1000만 口径
         # 页面实际당位：优先读分割单位字段，再看文案（避免「평균 시세 / 100만」误判）
         page_abs = 10_000_000
@@ -288,8 +296,11 @@ class RelistMixin:
             )
             page_abs = mania_trade_unit_abs(blob)
 
-        # 列表卡已是 1,000만당：强制千万写入，避免编辑页「평균/100만」把价÷10
+        # 纠正당位：调度层 unit 已是 원/1000만。四位数目标一律按 1000만당 写，
+        # 避免编辑页「평균 시세 / 100만」或列表误标把 3320 写成 340。
         try:
+            from core.pricing import mania_unit_price_digits_abs
+
             raw0 = data.get("raw") if isinstance(data.get("raw"), dict) else {}
             blob0 = " ".join(
                 str(x)
@@ -301,10 +312,16 @@ class RelistMixin:
                 )
                 if x
             )
-            if mania_trade_unit_abs(blob0) >= 10_000_000:
+            listed_abs = mania_trade_unit_abs(blob0)
+            if int(unit) >= 1000:
+                page_abs = 10_000_000
+            elif listed_abs == 1_000_000 or mania_unit_price_digits_abs(unit) == 1_000_000:
+                page_abs = 1_000_000
+            else:
                 page_abs = 10_000_000
         except Exception:
-            pass
+            if int(unit) >= 1000:
+                page_abs = 10_000_000
 
         if use_unit:
             # 手动填价：页面数字原样写入（已在调度层 round）
@@ -323,16 +340,16 @@ class RelistMixin:
                     manual_wp = int(raw_m["manual_write_price"])
             except (TypeError, ValueError):
                 manual_wp = None
+            # 先对齐 분할단위，再按最终당位算写入数字
+            try:
+                await self._ensure_split_division_unit(page_abs, qty_snap)
+            except Exception:
+                pass
             if manual_wp and manual_wp > 0:
                 write_price = manual_wp
             else:
                 # 千万口径 → 页面당位数字（1000만당 写 5510；若仍是 100만당 则写 551）
                 write_price = mania_write_unit_price(unit, page_trade_abs=page_abs)
-            # setUnit(억) 后「N개당」常被清空：100/1000만당都要写回
-            try:
-                await self._ensure_split_division_unit(page_abs, qty_snap)
-            except Exception:
-                pass
         else:
             write_price = total_from_unit_qty(
                 unit, qty_text, label=label, platform="itemmania"
@@ -348,9 +365,11 @@ class RelistMixin:
             if isinstance(order.get("raw"), dict):
                 order["raw"]["price_mode"] = "unit" if use_unit else "total"
                 order["raw"]["write_price"] = write_price
+                order["raw"]["page_trade_abs"] = int(page_abs)
         elif hasattr(order, "raw") and isinstance(order.raw, dict):
             order.raw["price_mode"] = "unit" if use_unit else "total"
             order.raw["write_price"] = write_price
+            order.raw["page_trade_abs"] = int(page_abs)
 
         price_plain = str(write_price)
 
@@ -420,11 +439,12 @@ class RelistMixin:
             _set_fail(f"未写入价格字段 sel={sel} mode={'unit' if use_unit else 'total'}")
             return False
 
-        # 写价后可能再次清空「개 당」；提交前补分割单位并按快照校验数量
+        # 写价后可能再次清空「개 당」/数量；补分割单位并强制恢复 min/max
+        # （1억~10억 切 만 时站点常清空；restore=True 才能提交）
         if use_unit:
             try:
                 await self._ensure_split_division_unit(
-                    page_abs, qty_snap, restore=False
+                    page_abs, qty_snap, restore=True
                 )
             except Exception:
                 pass
@@ -433,9 +453,12 @@ class RelistMixin:
             return False
         await asyncio.sleep(0.2)
 
-        # 按数量上下限改写标题区间槽
+        # 按数量上下限改写标题区间槽（固定数量单不改标题）
         try:
-            await self._rewrite_edit_title(data, qty_text, qty_snap)
+            from core.pricing import is_fixed_qty_order
+
+            if not is_fixed_qty_order(data):
+                await self._rewrite_edit_title(data, qty_text, qty_snap)
         except Exception:
             pass
 
